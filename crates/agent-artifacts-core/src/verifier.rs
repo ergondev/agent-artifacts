@@ -122,6 +122,13 @@ impl ArtifactBundleVerifier {
         self
     }
 
+    pub fn verify_directory(
+        &self,
+        bundle_dir: &Path,
+    ) -> Result<VerificationReport, VerificationError> {
+        self.verify_dir(bundle_dir)
+    }
+
     pub fn verify_dir(&self, bundle_dir: &Path) -> Result<VerificationReport, VerificationError> {
         let bundle_dir_buf = strip_trailing_slashes(bundle_dir);
         let bundle_dir = bundle_dir_buf.as_path();
@@ -180,6 +187,7 @@ impl ArtifactBundleVerifier {
         let mut folded_files: BTreeMap<String, String> = BTreeMap::new();
         let mut folded_dirs: BTreeMap<String, String> = BTreeMap::new();
         let mut files: Vec<VerifiedFile> = Vec::new();
+        let mut html_texts: Vec<(String, String)> = Vec::new();
         let mut all_script_hashes: BTreeSet<String> = BTreeSet::new();
         let mut all_style_hashes: BTreeSet<String> = BTreeSet::new();
         let mut total_bytes: u64 = 0;
@@ -221,6 +229,10 @@ impl ArtifactBundleVerifier {
             }
 
             let normalized_path = validate_and_normalize_posix_path(&raw_rel)?;
+            // M3: reject hidden dotfiles/dotdirs unconditionally so publish/MCP cannot leak .env or .git.
+            if normalized_path.split('/').any(|seg| seg.starts_with('.')) {
+                return Err(VerificationError::InvalidPath(normalized_path));
+            }
             let folded = unicode_case_fold(&normalized_path);
 
             if file_type.is_dir() {
@@ -282,26 +294,46 @@ impl ArtifactBundleVerifier {
             total_bytes = total_bytes.saturating_add(size_bytes);
 
             let sha256 = sha256_hex(&bytes);
-            let media_type = mime_guess::from_path(&normalized_path)
-                .first_or_octet_stream()
-                .essence_str()
-                .to_string();
+            let media_type = detect_media_type(&normalized_path);
 
-            let (script_hashes, style_hashes) =
-                if is_html_path(&normalized_path) || media_type == "text/html" {
-                    let text = String::from_utf8_lossy(&bytes);
-                    let scripts = extract_inline_tag_hashes(&text, "script", true);
-                    let styles = extract_inline_tag_hashes(&text, "style", false);
-                    for h in &scripts {
-                        all_script_hashes.insert(h.clone());
-                    }
-                    for h in &styles {
-                        all_style_hashes.insert(h.clone());
-                    }
-                    (scripts, styles)
-                } else {
-                    (Vec::new(), Vec::new())
-                };
+            let (script_hashes, style_hashes) = if is_html_path(&normalized_path)
+                || media_type == "text/html"
+            {
+                if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+                    return Err(VerificationError::UnsafeHtmlReference {
+                        file: normalized_path,
+                        reference: "encoding".to_string(),
+                        reason: "UTF-16 BOM HTML files are not permitted; use UTF-8".to_string(),
+                    });
+                }
+                if bytes.contains(&0x00) || bytes.contains(&0x1B) {
+                    return Err(VerificationError::UnsafeHtmlReference {
+                        file: normalized_path,
+                        reference: "encoding".to_string(),
+                        reason: "HTML file contains disallowed NUL or ESC bytes; use plain UTF-8"
+                            .to_string(),
+                    });
+                }
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| VerificationError::UnsafeHtmlReference {
+                        file: normalized_path.clone(),
+                        reference: "encoding".to_string(),
+                        reason: "HTML file is not valid UTF-8".to_string(),
+                    })?
+                    .to_owned();
+                let scripts = extract_inline_tag_hashes(&text, "script", true);
+                let styles = extract_inline_tag_hashes(&text, "style", false);
+                for h in &scripts {
+                    all_script_hashes.insert(h.clone());
+                }
+                for h in &styles {
+                    all_style_hashes.insert(h.clone());
+                }
+                html_texts.push((normalized_path.clone(), text));
+                (scripts, styles)
+            } else {
+                (Vec::new(), Vec::new())
+            };
 
             files.push(VerifiedFile {
                 path: normalized_path,
@@ -340,6 +372,12 @@ impl ArtifactBundleVerifier {
         }
 
         verify_declared_manifest_files(&manifest, &files)?;
+
+        let file_set: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        let mut html_budget = BundleHtmlBudget::new();
+        for (html_path, html_content) in &html_texts {
+            verify_html_references(html_path, html_content, &file_set, &mut html_budget)?;
+        }
 
         let bundle_sha256 = compute_bundle_digest(&files);
         let ctx = BundleContext {
@@ -497,6 +535,22 @@ pub(crate) fn open_no_follow(path: &Path) -> Result<File, std::io::Error> {
     options.open(path)
 }
 
+/// Resolves `rel_path` beneath `root` verifying that no ancestor or leaf component is a symlink.
+pub(crate) fn resolve_no_symlink_components(
+    root: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, VerificationError> {
+    let mut current = root.to_path_buf();
+    for segment in rel_path.split('/') {
+        current.push(segment);
+        let meta = fs::symlink_metadata(&current)?;
+        if meta.file_type().is_symlink() {
+            return Err(VerificationError::SymlinkRejected(rel_path.to_string()));
+        }
+    }
+    Ok(current)
+}
+
 fn read_bounded(file: File, max_bytes: u64) -> Result<Vec<u8>, std::io::Error> {
     let mut buf = Vec::new();
     let limit = max_bytes.saturating_add(1);
@@ -550,6 +604,831 @@ fn compute_bundle_digest(files: &[VerifiedFile]) -> String {
 fn is_html_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.ends_with(".html") || lower.ends_with(".htm")
+}
+
+/// Detects an accurate MIME media type for a bundle asset path.
+pub fn detect_media_type(path: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        return "text/html".to_string();
+    }
+    if lower.ends_with(".css") {
+        return "text/css".to_string();
+    }
+    if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        return "text/javascript".to_string();
+    }
+    if lower.ends_with(".json") || lower.ends_with(".map") {
+        return "application/json".to_string();
+    }
+    if lower.ends_with(".svg") {
+        return "image/svg+xml".to_string();
+    }
+    if lower.ends_with(".wasm") {
+        return "application/wasm".to_string();
+    }
+    if lower.ends_with(".woff2") {
+        return "font/woff2".to_string();
+    }
+    if lower.ends_with(".woff") {
+        return "font/woff".to_string();
+    }
+    if lower.ends_with(".md") {
+        return "text/markdown".to_string();
+    }
+    mime_guess::from_path(path)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string()
+}
+
+const HTML_PARSE_CHUNK_BYTES: usize = 512;
+const MAX_HTML_NODES: usize = 20_000;
+const MAX_BUNDLE_HTML_NODES: usize = 50_000;
+const MAX_HTML_DEPTH: usize = 512;
+const MAX_HTML_ATTRS_PER_TAG: usize = 128;
+const MAX_HTML_TOTAL_ATTRS: usize = 50_000;
+const MAX_BUNDLE_HTML_TOTAL_ATTRS: usize = 100_000;
+const MAX_HTML_PARSE_DURATION: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_BUNDLE_HTML_PARSE_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct BundleHtmlBudget {
+    deadline: std::time::Instant,
+    nodes_used: usize,
+    attrs_used: usize,
+}
+
+impl BundleHtmlBudget {
+    fn new() -> Self {
+        Self {
+            deadline: std::time::Instant::now() + MAX_BUNDLE_HTML_PARSE_DURATION,
+            nodes_used: 0,
+            attrs_used: 0,
+        }
+    }
+}
+
+/// Spec-compliant HTML5 document parser (`html5ever::parse_document`) with a lightweight
+/// `TreeSink` that validates URL-bearing attributes, `<base>`, `<meta http-equiv="refresh">`,
+/// `<meta charset>`, `<meta http-equiv="content-type">`, and `<iframe srcdoc>` across all
+/// HTML5/SVG/MathML contexts (including after `<script>`, `<style>`, `<foreignObject>`, CDATA,
+/// and foster parenting), feeding input in small chunks with strict per-file and bundle-wide
+/// node-count, relink-proof nesting-depth, attribute-count, and wall-clock deadline caps.
+fn verify_html_references(
+    html_path: &str,
+    html: &str,
+    bundle_files: &BTreeSet<&str>,
+    budget: &mut BundleHtmlBudget,
+) -> Result<(), VerificationError> {
+    use html5ever::interface::tree_builder::{
+        ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink,
+    };
+    use html5ever::tendril::{StrTendril, TendrilSink};
+    use html5ever::{parse_document, Attribute, LocalName, Namespace, ParseOpts, QualName};
+    use std::borrow::Cow;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const DOC_NODE: usize = 0;
+
+    struct NodeEntry {
+        name: Option<QualName>,
+        parent: Option<usize>,
+        template_contents: Option<usize>,
+        mathml_annotation_xml_integration_point: bool,
+    }
+
+    #[derive(Debug)]
+    struct ElemNameOwned(QualName);
+
+    impl ElemName for ElemNameOwned {
+        fn ns(&self) -> &Namespace {
+            &self.0.ns
+        }
+        fn local_name(&self) -> &LocalName {
+            &self.0.local
+        }
+    }
+
+    struct HtmlRefTreeSink<'a> {
+        html_path: &'a str,
+        bundle_files: &'a BTreeSet<&'a str>,
+        nodes: RefCell<Vec<NodeEntry>>,
+        bundle_nodes_used: RefCell<usize>,
+        total_attrs: RefCell<usize>,
+        bundle_attrs_used: RefCell<usize>,
+        error: Rc<RefCell<Option<VerificationError>>>,
+    }
+
+    impl<'a> HtmlRefTreeSink<'a> {
+        fn new(
+            html_path: &'a str,
+            bundle_files: &'a BTreeSet<&'a str>,
+            bundle_nodes_used: usize,
+            bundle_attrs_used: usize,
+            error: Rc<RefCell<Option<VerificationError>>>,
+        ) -> Self {
+            // Node 0 is always the Document node.
+            let doc = NodeEntry {
+                name: None,
+                parent: None,
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+            };
+            Self {
+                html_path,
+                bundle_files,
+                nodes: RefCell::new(vec![doc]),
+                bundle_nodes_used: RefCell::new(bundle_nodes_used.saturating_add(1)),
+                total_attrs: RefCell::new(0),
+                bundle_attrs_used: RefCell::new(bundle_attrs_used),
+                error,
+            }
+        }
+
+        fn has_error(&self) -> bool {
+            self.error.borrow().is_some()
+        }
+
+        fn set_error(&self, err: VerificationError) {
+            let mut slot = self.error.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(err);
+            }
+        }
+
+        fn push_node(&self, entry: NodeEntry) -> usize {
+            let mut nodes = self.nodes.borrow_mut();
+            let mut bundle_nodes = self.bundle_nodes_used.borrow_mut();
+            let next_bundle_nodes = bundle_nodes.saturating_add(1);
+            if !self.has_error()
+                && (nodes.len() >= MAX_HTML_NODES || next_bundle_nodes > MAX_BUNDLE_HTML_NODES)
+            {
+                let reason = if nodes.len() >= MAX_HTML_NODES {
+                    format!("HTML document exceeds maximum node count ({MAX_HTML_NODES})")
+                } else {
+                    format!(
+                        "bundle HTML exceeds maximum total node count ({MAX_BUNDLE_HTML_NODES})"
+                    )
+                };
+                drop(bundle_nodes);
+                drop(nodes);
+                self.set_error(VerificationError::UnsafeHtmlReference {
+                    file: self.html_path.to_string(),
+                    reference: "dom".to_string(),
+                    reason,
+                });
+                nodes = self.nodes.borrow_mut();
+            } else {
+                *bundle_nodes = next_bundle_nodes;
+            }
+            let id = nodes.len();
+            nodes.push(entry);
+            id
+        }
+
+        fn link_child(&self, parent_id: usize, child_id: usize) {
+            if self.has_error() || child_id == DOC_NODE {
+                return;
+            }
+            let mut nodes = self.nodes.borrow_mut();
+            // Relink-proof depth check: walk parent pointers directly up to MAX_HTML_DEPTH + 1
+            // steps so adoption-agency reparenting cannot reset or spoof cached depth.
+            let mut depth = 1usize;
+            let mut cur = Some(parent_id);
+            while let Some(id) = cur {
+                if id == child_id {
+                    drop(nodes);
+                    self.set_error(VerificationError::UnsafeHtmlReference {
+                        file: self.html_path.to_string(),
+                        reference: "dom".to_string(),
+                        reason: "HTML document contains a DOM parent cycle".to_string(),
+                    });
+                    return;
+                }
+                depth += 1;
+                if depth > MAX_HTML_DEPTH {
+                    drop(nodes);
+                    self.set_error(VerificationError::UnsafeHtmlReference {
+                        file: self.html_path.to_string(),
+                        reference: "dom".to_string(),
+                        reason: format!(
+                            "HTML document exceeds maximum nesting depth ({MAX_HTML_DEPTH})"
+                        ),
+                    });
+                    return;
+                }
+                cur = nodes.get(id).and_then(|n| n.parent);
+            }
+            if let Some(node) = nodes.get_mut(child_id) {
+                node.parent = Some(parent_id);
+            }
+        }
+
+        fn validate_attrs(&self, tag_name: &str, attrs: &[Attribute]) {
+            if self.has_error() {
+                return;
+            }
+            if attrs.len() > MAX_HTML_ATTRS_PER_TAG {
+                self.set_error(VerificationError::UnsafeHtmlReference {
+                    file: self.html_path.to_string(),
+                    reference: "dom".to_string(),
+                    reason: format!(
+                        "HTML element exceeds maximum attribute count ({MAX_HTML_ATTRS_PER_TAG})"
+                    ),
+                });
+                return;
+            }
+            {
+                let mut total = self.total_attrs.borrow_mut();
+                let mut bundle_total = self.bundle_attrs_used.borrow_mut();
+                *total = total.saturating_add(attrs.len());
+                *bundle_total = bundle_total.saturating_add(attrs.len());
+                if *total > MAX_HTML_TOTAL_ATTRS || *bundle_total > MAX_BUNDLE_HTML_TOTAL_ATTRS {
+                    let reason = if *total > MAX_HTML_TOTAL_ATTRS {
+                        format!(
+                            "HTML document exceeds maximum total attribute count ({MAX_HTML_TOTAL_ATTRS})"
+                        )
+                    } else {
+                        format!(
+                            "bundle HTML exceeds maximum total attribute count ({MAX_BUNDLE_HTML_TOTAL_ATTRS})"
+                        )
+                    };
+                    drop(bundle_total);
+                    drop(total);
+                    self.set_error(VerificationError::UnsafeHtmlReference {
+                        file: self.html_path.to_string(),
+                        reference: "dom".to_string(),
+                        reason,
+                    });
+                    return;
+                }
+            }
+            let tag_lower = str::to_ascii_lowercase(tag_name);
+            let reject_svg_data = tag_lower != "img";
+            let mut is_meta_refresh = false;
+            let mut is_meta_content_type = false;
+            let mut meta_content: Option<String> = None;
+
+            for attr in attrs {
+                let attr_name = str::to_ascii_lowercase(&attr.name.local);
+                let value = attr.value.as_ref();
+
+                if tag_lower == "iframe" && attr_name == "srcdoc" {
+                    self.set_error(VerificationError::UnsafeHtmlReference {
+                        file: self.html_path.to_string(),
+                        reference: "srcdoc".to_string(),
+                        reason: "iframe srcdoc is not permitted".to_string(),
+                    });
+                    return;
+                }
+
+                let res = if tag_lower == "base" && attr_name == "href" {
+                    validate_base_href(self.html_path, value)
+                } else if tag_lower == "meta" && attr_name == "charset" {
+                    validate_meta_charset(self.html_path, value)
+                } else if tag_lower == "meta" && attr_name == "http-equiv" {
+                    if value.trim().eq_ignore_ascii_case("refresh") {
+                        is_meta_refresh = true;
+                    } else if value.trim().eq_ignore_ascii_case("content-type") {
+                        is_meta_content_type = true;
+                    }
+                    Ok(())
+                } else if tag_lower == "meta" && attr_name == "content" {
+                    // LOW-6: browsers honour the FIRST `content` attribute on a <meta> tag.
+                    if meta_content.is_none() {
+                        meta_content = Some(value.to_string());
+                    }
+                    Ok(())
+                } else if attr_name == "srcset" {
+                    validate_srcset(self.html_path, value, self.bundle_files, reject_svg_data)
+                } else if matches!(
+                    attr_name.as_str(),
+                    "src" | "href" | "action" | "formaction" | "xlink:href"
+                ) || (tag_lower == "object" && attr_name == "data")
+                {
+                    validate_single_html_ref(
+                        self.html_path,
+                        value,
+                        self.bundle_files,
+                        reject_svg_data,
+                    )
+                } else {
+                    Ok(())
+                };
+
+                if let Err(err) = res {
+                    self.set_error(err);
+                    return;
+                }
+            }
+
+            if tag_lower == "meta" && is_meta_refresh {
+                if let Some(content) = meta_content.as_deref() {
+                    if let Err(err) =
+                        validate_meta_refresh(self.html_path, content, self.bundle_files)
+                    {
+                        self.set_error(err);
+                        return;
+                    }
+                }
+            }
+            if tag_lower == "meta" && is_meta_content_type {
+                if let Some(content) = meta_content.as_deref() {
+                    if let Err(err) = validate_meta_content_type_charset(self.html_path, content) {
+                        self.set_error(err);
+                    }
+                }
+            }
+        }
+    }
+
+    impl<'a> TreeSink for HtmlRefTreeSink<'a> {
+        type Handle = usize;
+        type Output = Result<(usize, usize), VerificationError>;
+        type ElemName<'b>
+            = ElemNameOwned
+        where
+            Self: 'b;
+
+        fn finish(self) -> Self::Output {
+            match self.error.borrow_mut().take() {
+                Some(err) => Err(err),
+                None => Ok((
+                    *self.bundle_nodes_used.borrow(),
+                    *self.bundle_attrs_used.borrow(),
+                )),
+            }
+        }
+
+        fn parse_error(&self, _msg: Cow<'static, str>) {}
+
+        fn get_document(&self) -> Self::Handle {
+            DOC_NODE
+        }
+
+        fn elem_name<'b>(&'b self, target: &'b Self::Handle) -> Self::ElemName<'b> {
+            let nodes = self.nodes.borrow();
+            let qn = nodes
+                .get(*target)
+                .and_then(|n| n.name.clone())
+                .expect("elem_name called on non-element node");
+            ElemNameOwned(qn)
+        }
+
+        fn create_element(
+            &self,
+            name: QualName,
+            attrs: Vec<Attribute>,
+            flags: ElementFlags,
+        ) -> Self::Handle {
+            if !self.has_error() {
+                self.validate_attrs(&name.local, &attrs);
+            }
+            let template_contents = if flags.template {
+                Some(self.push_node(NodeEntry {
+                    name: None,
+                    parent: None,
+                    template_contents: None,
+                    mathml_annotation_xml_integration_point: false,
+                }))
+            } else {
+                None
+            };
+            self.push_node(NodeEntry {
+                name: Some(name),
+                parent: None,
+                template_contents,
+                mathml_annotation_xml_integration_point: flags
+                    .mathml_annotation_xml_integration_point,
+            })
+        }
+
+        fn create_comment(&self, _text: StrTendril) -> Self::Handle {
+            self.push_node(NodeEntry {
+                name: None,
+                parent: None,
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+            })
+        }
+
+        fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> Self::Handle {
+            self.push_node(NodeEntry {
+                name: None,
+                parent: None,
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+            })
+        }
+
+        fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
+            if let NodeOrText::AppendNode(child_id) = child {
+                self.link_child(*parent, child_id);
+            }
+        }
+
+        fn append_based_on_parent_node(
+            &self,
+            element: &Self::Handle,
+            prev_element: &Self::Handle,
+            child: NodeOrText<Self::Handle>,
+        ) {
+            if self.has_error() {
+                return;
+            }
+            let has_parent = self
+                .nodes
+                .borrow()
+                .get(*element)
+                .and_then(|n| n.parent)
+                .is_some();
+            if has_parent {
+                self.append_before_sibling(element, child);
+            } else {
+                self.append(prev_element, child);
+            }
+        }
+
+        fn append_doctype_to_document(
+            &self,
+            _name: StrTendril,
+            _public_id: StrTendril,
+            _system_id: StrTendril,
+        ) {
+        }
+
+        fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
+            self.nodes
+                .borrow()
+                .get(*target)
+                .and_then(|n| n.template_contents)
+                .unwrap_or(DOC_NODE)
+        }
+
+        fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {
+            x == y
+        }
+
+        fn set_quirks_mode(&self, _mode: QuirksMode) {}
+
+        fn append_before_sibling(
+            &self,
+            sibling: &Self::Handle,
+            new_node: NodeOrText<Self::Handle>,
+        ) {
+            if self.has_error() {
+                return;
+            }
+            if let NodeOrText::AppendNode(child_id) = new_node {
+                let parent = self
+                    .nodes
+                    .borrow()
+                    .get(*sibling)
+                    .and_then(|n| n.parent)
+                    .unwrap_or(DOC_NODE);
+                self.link_child(parent, child_id);
+            }
+        }
+
+        fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
+            if self.has_error() {
+                return;
+            }
+            let tag_local = self
+                .nodes
+                .borrow()
+                .get(*target)
+                .and_then(|n| n.name.as_ref().map(|q| q.local.clone()));
+            if let Some(local) = tag_local {
+                self.validate_attrs(&local, &attrs);
+            }
+        }
+
+        fn remove_from_parent(&self, target: &Self::Handle) {
+            if let Some(node) = self.nodes.borrow_mut().get_mut(*target) {
+                node.parent = None;
+            }
+        }
+
+        fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
+            if self.has_error() {
+                return;
+            }
+            let children: Vec<usize> = self
+                .nodes
+                .borrow()
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, entry)| (entry.parent == Some(*node)).then_some(idx))
+                .collect();
+            for child_id in children {
+                self.link_child(*new_parent, child_id);
+                if self.has_error() {
+                    return;
+                }
+            }
+        }
+
+        fn is_mathml_annotation_xml_integration_point(&self, handle: &Self::Handle) -> bool {
+            self.nodes
+                .borrow()
+                .get(*handle)
+                .map(|n| n.mathml_annotation_xml_integration_point)
+                .unwrap_or(false)
+        }
+    }
+
+    let file_deadline = (std::time::Instant::now() + MAX_HTML_PARSE_DURATION).min(budget.deadline);
+    if std::time::Instant::now() > file_deadline {
+        return Err(VerificationError::UnsafeHtmlReference {
+            file: html_path.to_string(),
+            reference: "dom".to_string(),
+            reason: "bundle HTML exceeded maximum parse duration".to_string(),
+        });
+    }
+    let error = Rc::new(RefCell::new(None));
+    let sink = HtmlRefTreeSink::new(
+        html_path,
+        bundle_files,
+        budget.nodes_used,
+        budget.attrs_used,
+        Rc::clone(&error),
+    );
+    let mut parser = parse_document(sink, ParseOpts::default());
+    let mut offset = 0usize;
+    while offset < html.len() {
+        let mut end = (offset + HTML_PARSE_CHUNK_BYTES).min(html.len());
+        while end < html.len() && !html.is_char_boundary(end) {
+            end -= 1;
+        }
+        parser.process(html[offset..end].into());
+        if let Some(err) = error.borrow_mut().take() {
+            return Err(err);
+        }
+        if std::time::Instant::now() > file_deadline {
+            return Err(VerificationError::UnsafeHtmlReference {
+                file: html_path.to_string(),
+                reference: "dom".to_string(),
+                reason: "HTML document exceeded maximum parse duration".to_string(),
+            });
+        }
+        offset = end;
+    }
+    let (nodes_used, attrs_used) = parser.finish()?;
+    budget.nodes_used = nodes_used;
+    budget.attrs_used = attrs_used;
+    Ok(())
+}
+
+fn validate_meta_charset(html_path: &str, value: &str) -> Result<(), VerificationError> {
+    let normalized = value.trim().trim_matches(|c| c == '"' || c == '\'');
+    if normalized.eq_ignore_ascii_case("utf-8") || normalized.eq_ignore_ascii_case("utf8") {
+        Ok(())
+    } else {
+        Err(VerificationError::UnsafeHtmlReference {
+            file: html_path.to_string(),
+            reference: "encoding".to_string(),
+            reason: format!(
+                "non-UTF-8 <meta charset=\"{}\"> is not permitted",
+                normalized
+            ),
+        })
+    }
+}
+
+fn validate_meta_content_type_charset(
+    html_path: &str,
+    content: &str,
+) -> Result<(), VerificationError> {
+    let lower = content.to_ascii_lowercase();
+    for part in lower.split(';') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed.strip_prefix("charset") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                return validate_meta_charset(html_path, val);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_base_href(html_path: &str, value: &str) -> Result<(), VerificationError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let compact_lower: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if compact_lower.contains(':') || compact_lower.starts_with("//") {
+        return Err(VerificationError::UnsafeHtmlReference {
+            file: html_path.to_string(),
+            reference: trimmed.to_string(),
+            reason: "external or scheme-bearing <base href> is not permitted".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_srcset(
+    html_path: &str,
+    value: &str,
+    bundle_files: &BTreeSet<&str>,
+    reject_svg_data: bool,
+) -> Result<(), VerificationError> {
+    for candidate in value.split(',') {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let url_part = trimmed.split_ascii_whitespace().next().unwrap_or("");
+        if !url_part.is_empty() {
+            validate_single_html_ref(html_path, url_part, bundle_files, reject_svg_data)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_meta_refresh(
+    html_path: &str,
+    content: &str,
+    bundle_files: &BTreeSet<&str>,
+) -> Result<(), VerificationError> {
+    for part in content.split(';') {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("url=") {
+            let offset = trimmed.len() - rest.len();
+            let raw_url = trimmed[offset..]
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'');
+            if !raw_url.is_empty() {
+                validate_single_html_ref(html_path, raw_url, bundle_files, true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_single_html_ref(
+    html_path: &str,
+    value: &str,
+    bundle_files: &BTreeSet<&str>,
+    reject_svg_data: bool,
+) -> Result<(), VerificationError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('?') {
+        return Ok(());
+    }
+
+    // Browser scheme normalization strips ASCII whitespace and control characters.
+    let compact_lower: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+
+    if compact_lower.starts_with("javascript:") || compact_lower.starts_with("vbscript:") {
+        return Err(VerificationError::UnsafeHtmlReference {
+            file: html_path.to_string(),
+            reference: trimmed.to_string(),
+            reason: "executable script URL scheme is not permitted".to_string(),
+        });
+    }
+
+    if let Some(rest) = compact_lower.strip_prefix("data:") {
+        let media = rest.split([';', ',']).next().unwrap_or("");
+        let is_unsafe_svg = reject_svg_data && media == "image/svg+xml";
+        if is_unsafe_svg
+            || matches!(
+                media,
+                "" | "text/html"
+                    | "application/xhtml+xml"
+                    | "text/javascript"
+                    | "application/javascript"
+            )
+        {
+            return Err(VerificationError::UnsafeHtmlReference {
+                file: html_path.to_string(),
+                reference: trimmed.to_string(),
+                reason: format!("unsafe data: media type '{media}' is not permitted"),
+            });
+        }
+        return Ok(());
+    }
+
+    // Ignore external and non-bundle schemes.
+    for prefix in ["http://", "https://", "mailto:", "tel:", "blob:", "//"] {
+        if compact_lower.starts_with(prefix) {
+            return Ok(());
+        }
+    }
+
+    // Strip #fragment and ?query before path resolution.
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let path_part = without_frag.split('?').next().unwrap_or(without_frag);
+    if path_part.is_empty() {
+        return Ok(());
+    }
+
+    // Percent-decode BEFORE traversal and path validation so %2e%2e and %5c cannot bypass checks.
+    let decoded_path = percent_decode_utf8(path_part);
+    if decoded_path.contains('\\') || decoded_path.contains('\0') {
+        return Err(VerificationError::BrokenHtmlReference {
+            file: html_path.to_string(),
+            reference: trimmed.to_string(),
+            reason: "invalid path characters in reference".to_string(),
+        });
+    }
+
+    let resolved = resolve_html_relative_path(html_path, &decoded_path).ok_or_else(|| {
+        VerificationError::BrokenHtmlReference {
+            file: html_path.to_string(),
+            reference: trimmed.to_string(),
+            reason: "reference escapes bundle root".to_string(),
+        }
+    })?;
+
+    if resolved.is_empty() {
+        return Ok(());
+    }
+
+    if bundle_files.contains(resolved.as_str()) {
+        return Ok(());
+    }
+
+    // Also accept directory links that resolve to `<dir>/index.html`.
+    if decoded_path.ends_with('/') {
+        let index_candidate = format!("{resolved}/index.html");
+        if bundle_files.contains(index_candidate.as_str()) {
+            return Ok(());
+        }
+    }
+
+    Err(VerificationError::BrokenHtmlReference {
+        file: html_path.to_string(),
+        reference: trimmed.to_string(),
+        reason: format!("resolved path '{resolved}' does not exist in bundle"),
+    })
+}
+
+fn resolve_html_relative_path(html_path: &str, ref_path: &str) -> Option<String> {
+    let mut stack: Vec<&str> = Vec::new();
+    let rel_input = if let Some(rooted) = ref_path.strip_prefix('/') {
+        rooted
+    } else {
+        if let Some((parent, _)) = html_path.rsplit_once('/') {
+            for seg in parent.split('/') {
+                if !seg.is_empty() {
+                    stack.push(seg);
+                }
+            }
+        }
+        ref_path
+    };
+
+    for seg in rel_input.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop()?;
+        } else {
+            stack.push(seg);
+        }
+    }
+    Some(stack.join("/"))
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Extracts CSP `'sha256-...'` hashes for inline `<script>` or `<style>` elements.
@@ -850,5 +1729,509 @@ mod tests {
             .verify_dir(tmp.path())
             .expect_err("custom rule error");
         assert!(matches!(err, VerificationError::CustomRuleFailed(1)));
+    }
+
+    #[test]
+    fn verifies_valid_html_references_and_ignores_external_and_script_text() {
+        let tmp = tempdir().expect("tempdir");
+        fs::create_dir_all(tmp.path().join("assets")).expect("mkdir assets");
+        fs::create_dir_all(tmp.path().join("pages")).expect("mkdir pages");
+        fs::write(tmp.path().join("assets/theme.css"), "body{}").expect("css");
+        fs::write(tmp.path().join("assets/app.js"), "console.log(1);").expect("js");
+        fs::write(
+            tmp.path().join("pages/about.html"),
+            r#"<!doctype html><html><head><link rel="stylesheet" href="../assets/theme.css"></head><body><a href="/index.html#top">Home</a></body></html>"#,
+        )
+        .expect("about");
+        fs::write(
+            tmp.path().join("index.html"),
+            r##"<!doctype html><html><head>
+            <link rel="stylesheet" href="/assets/theme.css?v=1">
+            <link rel="stylesheet" href="./assets/theme.css">
+            </head><body>
+            <!-- <img src="./nonexistent-comment.png"> -->
+            <a href="https://example.org/docs">Ext</a>
+            <a href="http://example.org">Http</a>
+            <a href="mailto:test@example.org">Mail</a>
+            <a href="tel:+123456">Tel</a>
+            <a href="#section">Frag</a>
+            <img src="data:image/png;base64,AA==">
+            <a href="pages/about.html">About</a>
+            <script src="./assets/app.js"></script>
+            <script>const html = '<a href="./fake-in-js.html">x</a>';</script>
+            </body></html>"##,
+        )
+        .expect("index");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+
+        let report = ArtifactBundleVerifier::new()
+            .verify_directory(tmp.path())
+            .expect("valid refs");
+        assert_eq!(report.entry, "index.html");
+    }
+
+    #[test]
+    fn rejects_broken_and_escaping_html_references() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+        fs::write(
+            tmp.path().join("index.html"),
+            r#"<html><head><link rel="stylesheet" href="./missing.css"></head></html>"#,
+        )
+        .expect("write");
+        let err = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("broken ref");
+        assert!(matches!(err, VerificationError::BrokenHtmlReference { .. }));
+
+        fs::write(
+            tmp.path().join("index.html"),
+            r#"<html><body><img src="../outside.png"></body></html>"#,
+        )
+        .expect("write escaping");
+        let err2 = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("escaping ref");
+        assert!(matches!(
+            err2,
+            VerificationError::BrokenHtmlReference { .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_javascript_href_in_html() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+        fs::write(
+            tmp.path().join("index.html"),
+            r#"<html><body><a href="JaVaScRiPt:alert(1)">Bad</a></body></html>"#,
+        )
+        .expect("write");
+        let err = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("javascript url");
+        assert!(matches!(err, VerificationError::UnsafeHtmlReference { .. }));
+
+        // Also catch obfuscated whitespace/control characters.
+        fs::write(
+            tmp.path().join("index.html"),
+            "<html><body><a href=\"java\tscript:alert(1)\">Bad</a></body></html>",
+        )
+        .expect("write obfuscated");
+        let err2 = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("obfuscated javascript url");
+        assert!(matches!(
+            err2,
+            VerificationError::UnsafeHtmlReference { .. }
+        ));
+    }
+
+    #[test]
+    fn html_verifier_blocks_entities_data_html_formaction_srcdoc_comments_and_pct_traversal() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+
+        let bad_cases = [
+            // HTML entity encoded javascript:
+            r#"<html><body><a href="&#106;avascript:alert(1)">x</a></body></html>"#,
+            r#"<html><body><a href="java&#x09;script&colon;alert(1)">x</a></body></html>"#,
+            // vbscript: and data:text/html
+            r#"<html><body><a href="vbscript:msgbox(1)">x</a></body></html>"#,
+            r#"<html><body><iframe src="data:text/html,<script>alert(1)</script>"></iframe></body></html>"#,
+            // formaction / action / object data / iframe srcdoc
+            r#"<html><body><button formaction="javascript:alert(1)">go</button></body></html>"#,
+            r#"<html><body><iframe srcdoc="<script>alert(1)</script>"></iframe></body></html>"#,
+            r#"<html><body><object data="javascript:alert(1)"></object></body></html>"#,
+            // HTML5 abrupt comment endings exposing dangerous link
+            r#"<html><body><!--><a href="javascript:alert(1)">x</a></body></html>"#,
+            r#"<html><body><!--comment--!><a href="javascript:alert(1)">x</a></body></html>"#,
+            // External base href and meta refresh
+            r#"<html><head><base href="https://evil.example/"></head></html>"#,
+            r#"<html><head><meta http-equiv="refresh" content="0;url=javascript:alert(1)"></head></html>"#,
+            // Percent-encoded traversal
+            r#"<html><body><img src="%2e%2e/outside.png"></body></html>"#,
+        ];
+
+        for html in bad_cases {
+            fs::write(tmp.path().join("index.html"), html).expect("write bad html");
+            let err = ArtifactBundleVerifier::new()
+                .verify_dir(tmp.path())
+                .expect_err(&format!("must reject: {html}"));
+            assert!(
+                matches!(
+                    err,
+                    VerificationError::UnsafeHtmlReference { .. }
+                        | VerificationError::BrokenHtmlReference { .. }
+                ),
+                "unexpected error for {html}: {err:?}"
+            );
+        }
+
+        // Decoy file containing '&' must not allow encoded javascript: bypass.
+        fs::write(tmp.path().join("decoy&file.html"), "<html></html>").expect("decoy");
+        fs::write(
+            tmp.path().join("index.html"),
+            r#"<html><body><a href="&#106;avascript:alert(1)">decoy</a></body></html>"#,
+        )
+        .expect("write decoy bypass");
+        assert!(matches!(
+            ArtifactBundleVerifier::new().verify_dir(tmp.path()),
+            Err(VerificationError::UnsafeHtmlReference { .. })
+        ));
+    }
+
+    #[test]
+    fn html_verifier_is_linear_on_1mib_script_tags() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+        let mut html = String::with_capacity(1_100_000);
+        html.push_str("<!doctype html><html><body>");
+        let chunk = "<script>/* padding */ const x = 1;</script>\n";
+        while html.len() < 1_024 * 1024 {
+            html.push_str(chunk);
+        }
+        html.push_str("</body></html>");
+        fs::write(tmp.path().join("index.html"), &html).expect("write 1mb html");
+
+        let start = std::time::Instant::now();
+        let res = ArtifactBundleVerifier::new().verify_dir(tmp.path());
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(res, Err(VerificationError::UnsafeHtmlReference { .. })),
+            "expected node-cap rejection for >20k <script> elements, got {res:?}"
+        );
+        assert!(
+            elapsed.as_millis() < 2500,
+            "1 MiB script HTML verification took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn html_verifier_blocks_round2_html5_bypasses_and_unclosed_script_dos() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+
+        let bad_cases = [
+            // Round 2 parser-confusion payloads
+            r#"<html><body></p x="<!--"><a href="javascript:alert(1)">x</a></body></html>"#,
+            r#"<html><head><title><!--</title></head><body><a href="javascript:alert(1)">x</a></body></html>"#,
+            r#"<html><body><textarea><!--</textarea><a href="javascript:alert(1)">x</a></body></html>"#,
+            r#"<html><body><script:x><a href="javascript:alert(1)">x</a></body></html>"#,
+            r#"<html><body><svg><style><a href="javascript:alert(1)">x</a></style></svg></body></html>"#,
+            r#"<html><body><!x <!-- ><a href="javascript:alert(1)">x</a></body></html>"#,
+            r#"<html><body><a =" href="javascript:alert(1)">x</a></body></html>"#,
+            // LOW-6: duplicate <meta content> (first content wins per browser rules)
+            r#"<html><head><meta http-equiv="refresh" content="0;url=javascript:alert(1)" content="0;url=https://safe.example/"></head></html>"#,
+            // LOW-5: data:image/svg+xml inside <iframe>
+            r#"<html><body><iframe src="data:image/svg+xml,<svg onload=alert(1)>"></iframe></body></html>"#,
+        ];
+
+        for html in bad_cases {
+            fs::write(tmp.path().join("index.html"), html).expect("write bad html");
+            let err = ArtifactBundleVerifier::new()
+                .verify_dir(tmp.path())
+                .expect_err(&format!("must reject: {html}"));
+            assert!(
+                matches!(
+                    err,
+                    VerificationError::UnsafeHtmlReference { .. }
+                        | VerificationError::BrokenHtmlReference { .. }
+                ),
+                "unexpected error for {html}: {err:?}"
+            );
+        }
+
+        // Unclosed <script> followed by 256 KiB of repeated `</script ` must stay linear O(n).
+        let mut dos_html = String::with_capacity(270_000);
+        dos_html.push_str("<!doctype html><html><body><script>");
+        while dos_html.len() < 256 * 1024 {
+            dos_html.push_str("</script ");
+        }
+        fs::write(tmp.path().join("index.html"), &dos_html).expect("write dos html");
+        let start = std::time::Instant::now();
+        let _ = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect("unclosed script must verify linearly");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_millis() < 500,
+            "unclosed <script> with 256 KiB `</script ` took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn html_verifier_blocks_payloads_after_script_and_svg_mathml_bypasses() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+
+        let bad_cases = [
+            // H-1: payloads AFTER <script>1</script> must still be checked!
+            r#"<html><body><script>1</script><a href="javascript:alert(1)">x</a></body></html>"#,
+            r#"<html><head><script>1</script><base href="https://evil.example/"></head></html>"#,
+            r#"<html><body><script>1</script><iframe src="data:text/html,x"></iframe></body></html>"#,
+            r#"<html><body><script>1</script><img src="../../x.png"></body></html>"#,
+            // M-2: SVG/MathML tree-construction bypasses
+            r#"<html><body><svg><p><title><!--</title><a href="javascript:alert(1)">x</a><!-- --></body></html>"#,
+            r#"<html><body><svg><foreignObject><title><!--</title><a href="javascript:alert(1)">x</a><!-- --></body></html>"#,
+            r#"<html><body><svg><![CDATA[><!--]]></svg><a href="javascript:alert(1)">x</a><!-- --></body></html>"#,
+            r#"<html><body><svg></math><style><a href="javascript:alert(1)">x</a></style></svg></body></html>"#,
+        ];
+
+        for html in bad_cases {
+            fs::write(tmp.path().join("index.html"), html).expect("write bad html");
+            let err = ArtifactBundleVerifier::new()
+                .verify_dir(tmp.path())
+                .expect_err(&format!("must reject: {html}"));
+            assert!(
+                matches!(
+                    err,
+                    VerificationError::UnsafeHtmlReference { .. }
+                        | VerificationError::BrokenHtmlReference { .. }
+                ),
+                "unexpected error for {html}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_hidden_dotfiles_in_bundle_dir() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+        fs::write(tmp.path().join("index.html"), "<html></html>").expect("html");
+        fs::write(tmp.path().join(".env"), "SECRET=123").expect(".env");
+
+        let err = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("must reject .env");
+        assert!(matches!(err, VerificationError::InvalidPath(_)));
+
+        fs::remove_file(tmp.path().join(".env")).expect("rm .env");
+        fs::create_dir_all(tmp.path().join(".git")).expect("mkdir .git");
+        fs::write(tmp.path().join(".git/config"), "[core]").expect(".git/config");
+        let err2 = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("must reject .git/config");
+        assert!(matches!(err2, VerificationError::InvalidPath(_)));
+    }
+
+    #[test]
+    fn html_verifier_caps_adoption_agency_and_deep_nesting_dos() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+
+        // Adoption agency DoS: 110 KiB and 256 KiB of repeated `<b aN>` followed by `<p>x</p>`.
+        for target_len in [110 * 1024, 256 * 1024] {
+            let mut html = String::with_capacity(target_len + 64);
+            html.push_str("<!doctype html><html><body>");
+            let mut n = 0usize;
+            while html.len() < target_len {
+                html.push_str(&format!("<b a{n}>"));
+                n += 1;
+            }
+            html.push_str("<p>x</p></body></html>");
+            fs::write(tmp.path().join("index.html"), &html).expect("write adoption agency dos");
+            let start = std::time::Instant::now();
+            let err = ArtifactBundleVerifier::new()
+                .verify_dir(tmp.path())
+                .expect_err("adoption agency DoS must be rejected by depth/node cap");
+            let elapsed = start.elapsed();
+            assert!(matches!(err, VerificationError::UnsafeHtmlReference { .. }));
+            assert!(
+                elapsed.as_secs() < 1,
+                "adoption agency DoS ({target_len}B) took too long: {elapsed:?}"
+            );
+        }
+
+        // Deep nesting DoS: 256 KiB of nested `<div>` tags.
+        let mut nested = String::with_capacity(264 * 1024);
+        nested.push_str("<!doctype html><html><body>");
+        while nested.len() < 256 * 1024 {
+            nested.push_str("<div>");
+        }
+        fs::write(tmp.path().join("index.html"), &nested).expect("write deep nesting dos");
+        let start = std::time::Instant::now();
+        let err = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("deep nesting DoS must be rejected");
+        let elapsed = start.elapsed();
+        assert!(matches!(err, VerificationError::UnsafeHtmlReference { .. }));
+        assert!(
+            elapsed.as_secs() < 1,
+            "deep nesting DoS took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_utf16_bom_html_files() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+        let payload = r#"<html><body><a href="javascript:alert(1)">x</a></body></html>"#;
+
+        // UTF-16 LE BOM
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for unit in payload.encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(tmp.path().join("index.html"), &utf16_le).expect("write utf16le");
+        assert!(matches!(
+            ArtifactBundleVerifier::new().verify_dir(tmp.path()),
+            Err(VerificationError::UnsafeHtmlReference { .. })
+        ));
+
+        // UTF-16 BE BOM
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for unit in payload.encode_utf16() {
+            utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        fs::write(tmp.path().join("index.html"), &utf16_be).expect("write utf16be");
+        assert!(matches!(
+            ArtifactBundleVerifier::new().verify_dir(tmp.path()),
+            Err(VerificationError::UnsafeHtmlReference { .. })
+        ));
+    }
+
+    #[test]
+    fn html_verifier_caps_round5_dos_payloads() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+
+        // 1. Adoption-agency depth reset + formatting element explosion (~160 KB) + </article><p>x
+        let mut p1 = String::with_capacity(170 * 1024);
+        p1.push_str("<!doctype html><html><body>");
+        let mut n = 0usize;
+        while p1.len() < 160 * 1024 {
+            p1.push_str(&format!("<b><i a{n}><u a{n}><s a{n}><div></b>"));
+            n += 1;
+        }
+        p1.push_str("</article><p>x");
+        fs::write(tmp.path().join("index.html"), &p1).expect("write p1");
+        let start = std::time::Instant::now();
+        let err = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("payload 1 must be rejected");
+        assert!(matches!(err, VerificationError::UnsafeHtmlReference { .. }));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(2500),
+            "payload 1 took too long: {:?}",
+            start.elapsed()
+        );
+
+        // 2. Depth reset + repeated </ul> (392 KB)
+        let mut p2 = String::with_capacity(400 * 1024);
+        p2.push_str("<!doctype html><html><body>");
+        let mut n = 0usize;
+        while p2.len() < 200 * 1024 {
+            p2.push_str(&format!("<b><i a{n}><div></b>"));
+            n += 1;
+        }
+        while p2.len() < 392 * 1024 {
+            p2.push_str("</ul>");
+        }
+        fs::write(tmp.path().join("index.html"), &p2).expect("write p2");
+        let start = std::time::Instant::now();
+        let err = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("payload 2 must be rejected");
+        assert!(matches!(err, VerificationError::UnsafeHtmlReference { .. }));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(2500),
+            "payload 2 took too long: {:?}",
+            start.elapsed()
+        );
+
+        // 3. One <b> with 8,000 attributes followed by repeated <p>x
+        let mut p3 = String::with_capacity(128 * 1024);
+        p3.push_str("<!doctype html><html><body><b");
+        for i in 0..8_000 {
+            p3.push_str(&format!(" a{i}"));
+        }
+        p3.push('>');
+        for _ in 0..500 {
+            p3.push_str("<p>x");
+        }
+        fs::write(tmp.path().join("index.html"), &p3).expect("write p3");
+        let start = std::time::Instant::now();
+        let err = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("payload 3 must be rejected");
+        assert!(matches!(err, VerificationError::UnsafeHtmlReference { .. }));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(2500),
+            "payload 3 took too long: {:?}",
+            start.elapsed()
+        );
+
+        // 4. One tag with 160,000 attributes
+        let mut p4 = String::with_capacity(1_280 * 1024);
+        p4.push_str("<!doctype html><html><body><b");
+        for i in 0..160_000 {
+            p4.push_str(&format!(" a{i}"));
+        }
+        p4.push('>');
+        fs::write(tmp.path().join("index.html"), &p4).expect("write p4");
+        let start = std::time::Instant::now();
+        let err = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("payload 4 must be rejected");
+        assert!(matches!(err, VerificationError::UnsafeHtmlReference { .. }));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(2500),
+            "payload 4 took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn rejects_non_utf8_declared_charset_and_nul_or_esc_bytes() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+
+        // ISO-2022-JP with ESC byte and meta charset
+        let iso_bytes =
+            b"<html><head><meta charset=\"iso-2022-jp\"></head><body>\x1b$B</body></html>";
+        fs::write(tmp.path().join("index.html"), iso_bytes).expect("write iso");
+        assert!(matches!(
+            ArtifactBundleVerifier::new().verify_dir(tmp.path()),
+            Err(VerificationError::UnsafeHtmlReference { .. })
+        ));
+
+        // BOM-less UTF-16 (`<?x` with NUL bytes)
+        let bomless_utf16 = b"<\x00?\x00x\x00m\x00l\x00";
+        fs::write(tmp.path().join("index.html"), bomless_utf16).expect("write bomless utf16");
+        assert!(matches!(
+            ArtifactBundleVerifier::new().verify_dir(tmp.path()),
+            Err(VerificationError::UnsafeHtmlReference { .. })
+        ));
+
+        // <meta charset="latin1">
+        fs::write(
+            tmp.path().join("index.html"),
+            r#"<html><head><meta charset="latin1"></head><body>ok</body></html>"#,
+        )
+        .expect("write latin1");
+        assert!(matches!(
+            ArtifactBundleVerifier::new().verify_dir(tmp.path()),
+            Err(VerificationError::UnsafeHtmlReference { .. })
+        ));
+
+        // <meta http-equiv="content-type" content="text/html; charset=shift_jis">
+        fs::write(
+            tmp.path().join("index.html"),
+            r#"<html><head><meta http-equiv="content-type" content="text/html; charset=shift_jis"></head><body>ok</body></html>"#,
+        )
+        .expect("write http-equiv content-type");
+        assert!(matches!(
+            ArtifactBundleVerifier::new().verify_dir(tmp.path()),
+            Err(VerificationError::UnsafeHtmlReference { .. })
+        ));
+
+        // Valid UTF-8 <meta charset="utf-8"> passes
+        fs::write(
+            tmp.path().join("index.html"),
+            r#"<html><head><meta charset="utf-8"></head><body>ok</body></html>"#,
+        )
+        .expect("write utf8");
+        assert!(ArtifactBundleVerifier::new().verify_dir(tmp.path()).is_ok());
     }
 }

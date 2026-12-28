@@ -8,10 +8,14 @@ description = "Core static artifact verifier, policy hooks, blob store, catalogu
 
 [dependencies]
 base64.workspace = true
+flate2.workspace = true
+html5ever.workspace = true
 mime_guess.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tar.workspace = true
 thiserror.workspace = true
 unicode-normalization.workspace = true
 uuid.workspace = true
@@ -21,4 +25,4 @@ walkdir.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-tempfile = "3.17"
+tempfile.workspace = true

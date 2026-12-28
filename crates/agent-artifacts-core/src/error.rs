@@ -56,6 +56,20 @@ pub enum VerificationError {
     #[error("custom bundle rule failed with {0} error finding(s)")]
     CustomRuleFailed(usize),
 
+    #[error("unsafe HTML reference in '{file}': '{reference}' ({reason})")]
+    UnsafeHtmlReference {
+        file: String,
+        reference: String,
+        reason: String,
+    },
+
+    #[error("broken HTML reference in '{file}': '{reference}' ({reason})")]
+    BrokenHtmlReference {
+        file: String,
+        reference: String,
+        reason: String,
+    },
+
     #[error("I/O error during verification: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -114,5 +128,83 @@ pub enum CatalogueError {
     Io(#[from] std::io::Error),
 
     #[error("failed to parse catalogue JSON: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum BuilderError {
+    #[error("source directory does not exist or is not a directory: {0}")]
+    InvalidSourceDir(String),
+
+    #[error("output directory is invalid: {0}")]
+    InvalidOutputDir(String),
+
+    #[error("output directory must not be inside source directory: {0}")]
+    OutputInsideSource(String),
+
+    #[error("theme directory does not exist or is not a directory: {0}")]
+    InvalidThemeDir(String),
+
+    #[error("invalid artifact id: {0}")]
+    InvalidId(String),
+
+    #[error("unsafe or non-POSIX relative path: {0}")]
+    InvalidPath(String),
+
+    #[error("non-NFC Unicode path rejected: {path} (normalized: {normalized})")]
+    NonNfcPath { path: String, normalized: String },
+
+    #[error("case-folded path collision between {first} and {second}")]
+    PathCollision { first: String, second: String },
+
+    #[error("symlinks are not permitted when building artifact bundles: {0}")]
+    SymlinkRejected(String),
+
+    #[error("non-regular file type (FIFO, socket, or device) is not permitted: {0}")]
+    UnsupportedFileType(String),
+
+    #[error("bundle entry file does not exist in source directory: {0}")]
+    MissingEntry(String),
+
+    #[error("bundle verification failed after staging: {0}")]
+    Verification(#[from] VerificationError),
+
+    #[error("I/O error while building bundle: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("JSON serialization error while building bundle: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum PublishError {
+    #[error("bundle verification failed before publish: {0}")]
+    Verification(#[from] VerificationError),
+
+    #[error("local store publish failed: {0}")]
+    Store(#[from] StoreError),
+
+    #[error("invalid publish target: {0}")]
+    InvalidTarget(String),
+
+    #[error("invalid publish slug: {0}")]
+    InvalidSlug(String),
+
+    #[error("insecure transport rejected: {0}")]
+    InsecureTransport(String),
+
+    #[error("HTTP publish failed (status {status}): {message}")]
+    HttpFailed { status: u16, message: String },
+
+    #[error("HTTP request error: {0}")]
+    HttpClient(String),
+
+    #[error("publish command hook failed: {0}")]
+    CommandFailed(String),
+
+    #[error("I/O error during publish: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("JSON error during publish: {0}")]
     Json(#[from] serde_json::Error),
 }
