@@ -120,35 +120,16 @@ impl BundleBuilder {
         }
 
         let canonical_src = fs::canonicalize(src_dir)?;
-        if let Some(parent) = out_dir.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let abs_out = if out_dir.is_absolute() {
-            out_dir.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(out_dir)
-        };
-        let parent_for_canon = abs_out.parent().unwrap_or_else(|| Path::new("."));
-        let candidate_out = if parent_for_canon.exists() {
-            let canon_parent = fs::canonicalize(parent_for_canon)?;
-            match abs_out.file_name() {
-                Some(name) => canon_parent.join(name),
-                None => canon_parent,
-            }
-        } else {
-            abs_out.clone()
-        };
+        let candidate_out = resolve_candidate_out_path(out_dir)?;
 
-        // H2: reject overlapping src_dir <-> out_dir in BOTH directions.
+        // H2 + LOW-4: reject overlapping src_dir <-> out_dir BEFORE creating any parent directories.
         if candidate_out.starts_with(&canonical_src) || canonical_src.starts_with(&candidate_out) {
             return Err(BuilderError::OutputInsideSource(
                 out_dir.display().to_string(),
             ));
         }
 
-        // H2: also reject overlapping theme_dir <-> out_dir in BOTH directions.
+        // H2 + LOW-4: also reject overlapping theme_dir <-> out_dir in BOTH directions.
         if let Some(ref theme_dir_raw) = opts.theme_dir {
             let theme_dir_buf = strip_trailing_slashes(theme_dir_raw);
             if let Ok(canon_theme) = fs::canonicalize(&theme_dir_buf) {
@@ -160,6 +141,12 @@ impl BundleBuilder {
                         out_dir.display()
                     )));
                 }
+            }
+        }
+
+        if let Some(parent) = out_dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
             }
         }
 
@@ -186,7 +173,7 @@ impl BundleBuilder {
         let existing_manifest = load_existing_manifest(src_dir, &opts.limits)?;
 
         // Prepare sibling staging directory adjacent to out_dir with mode 0700 on Unix (M8).
-        let stage_parent = abs_out
+        let stage_parent = candidate_out
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
@@ -474,6 +461,52 @@ fn create_private_dir(path: &Path) -> Result<(), BuilderError> {
     Ok(())
 }
 
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolves `out_dir` against the deepest existing ancestor without creating any directories.
+fn resolve_candidate_out_path(out_dir: &Path) -> std::io::Result<PathBuf> {
+    let abs = if out_dir.is_absolute() {
+        out_dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(out_dir)
+    };
+    let normalized = normalize_lexical_path(&abs);
+    let mut existing = normalized.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            suffix.push(name.to_os_string());
+        } else {
+            break;
+        }
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    let mut resolved = if existing.exists() {
+        fs::canonicalize(existing)?
+    } else {
+        existing.to_path_buf()
+    };
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
 fn is_hidden_rel_path(rel_path: &str) -> bool {
     rel_path.split('/').any(|seg| seg.starts_with('.'))
 }
@@ -502,6 +535,11 @@ fn copy_tree_safe(
         .follow_links(false)
         .min_depth(1)
         .max_depth(limits.max_depth + 1)
+        .into_iter()
+        // M3 + LOW-3: prune hidden dotfiles/dotdirs BEFORE enforcing the traversal entry cap.
+        .filter_entry(|e| {
+            include_hidden || e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.')
+        })
     {
         let dir_entry = entry_res
             .map_err(|e| BuilderError::Io(std::io::Error::other(format!("walkdir error: {e}"))))?;
@@ -889,5 +927,47 @@ mod tests {
         assert!(!out.join(".env").exists());
         assert!(!out.join(".git").exists());
         assert!(!res.report.files.iter().any(|f| f.path.starts_with('.')));
+    }
+
+    #[test]
+    fn builder_large_hidden_dir_does_not_hit_file_limit() {
+        let src = tempdir().expect("src");
+        let out_parent = tempdir().expect("out_parent");
+        let out = out_parent.path().join("dist");
+
+        fs::write(src.path().join("index.html"), "<html></html>").expect("html");
+        let git_dir = src.path().join(".git/objects");
+        fs::create_dir_all(&git_dir).expect("mkdir .git/objects");
+        for i in 0..50 {
+            fs::write(git_dir.join(format!("obj{i}")), "x").expect("write obj");
+        }
+
+        let mut opts = BundleBuildOptions::new(src.path(), &out);
+        opts.limits = VerificationLimits {
+            max_file_count: 10,
+            ..VerificationLimits::default()
+        };
+        let res = BundleBuilder::new()
+            .build(&opts)
+            .expect("hidden files must not exhaust max_file_count");
+        assert!(!out.join(".git").exists());
+        assert!(!res.report.files.iter().any(|f| f.path.starts_with('.')));
+    }
+
+    #[test]
+    fn builder_rejects_nested_out_without_creating_parent_dirs() {
+        let src = tempdir().expect("src");
+        fs::write(src.path().join("index.html"), "<html></html>").expect("html");
+
+        let nested_out = src.path().join("a/b/out");
+        let opts = BundleBuildOptions::new(src.path(), &nested_out);
+        let err = BundleBuilder::new()
+            .build(&opts)
+            .expect_err("nested output inside src must fail");
+        assert!(matches!(err, BuilderError::OutputInsideSource(_)));
+        assert!(
+            !src.path().join("a").exists(),
+            "rejected --out must not create parent directories inside src"
+        );
     }
 }

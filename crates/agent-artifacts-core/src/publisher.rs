@@ -4,6 +4,7 @@ use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -489,9 +490,21 @@ impl HttpPublishTarget {
         }
 
         let reference = if let Some(ref_val) = parsed.get("reference") {
-            serde_json::from_value::<ArtifactReference>(ref_val.clone())
-                .map(|r| r.sanitized())
-                .unwrap_or_else(|_| default_reference(report, &location))
+            match serde_json::from_value::<ArtifactReference>(ref_val.clone()) {
+                Ok(r) => {
+                    let ref_digest = r.digest.strip_prefix("sha256:").unwrap_or(&r.digest);
+                    if r.id != report.manifest.id
+                        || !ref_digest.eq_ignore_ascii_case(&report.bundle_sha256)
+                    {
+                        return Err(PublishError::HttpClient(
+                            "server returned reference that does not match locally verified artifact id or digest"
+                                .to_string(),
+                        ));
+                    }
+                    r.sanitized()
+                }
+                Err(_) => default_reference(report, &location),
+            }
         } else {
             default_reference(report, &location)
         };
@@ -649,14 +662,27 @@ impl CommandPublishTarget {
     }
 }
 
-fn read_pipe_bounded<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+fn read_pipe_bounded<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(r) = pipe {
-            let _ = r.take(MAX_HOOK_OUTPUT_BYTES).read_to_end(&mut buf);
+        let mut kept = Vec::new();
+        if let Some(mut r) = pipe {
+            let cap = MAX_HOOK_OUTPUT_BYTES as usize;
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if kept.len() < cap {
+                    let remaining = cap - kept.len();
+                    let take = n.min(remaining);
+                    kept.extend_from_slice(&chunk[..take]);
+                }
+            }
         }
-        buf
-    })
+        let _ = tx.send(kept);
+    });
+    rx
 }
 
 impl ArtifactPublishTarget for CommandPublishTarget {
@@ -698,6 +724,11 @@ impl ArtifactPublishTarget for CommandPublishTarget {
                 cmd.env_remove("AGENT_ARTIFACTS_SLUG");
             }
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
 
         let mut child = cmd.spawn().map_err(|e| {
             PublishError::CommandFailed(sanitize_terminal_text(&redact_publish_text(
@@ -705,9 +736,10 @@ impl ArtifactPublishTarget for CommandPublishTarget {
                 parent_token.as_deref(),
             )))
         })?;
+        let child_pid = child.id();
 
-        let stdout_handle = read_pipe_bounded(child.stdout.take());
-        let stderr_handle = read_pipe_bounded(child.stderr.take());
+        let stdout_rx = read_pipe_bounded(child.stdout.take());
+        let stderr_rx = read_pipe_bounded(child.stderr.take());
 
         let deadline = Instant::now() + self.timeout;
         let status = loop {
@@ -715,10 +747,16 @@ impl ArtifactPublishTarget for CommandPublishTarget {
                 Ok(Some(s)) => break s,
                 Ok(None) => {
                     if Instant::now() >= deadline {
+                        #[cfg(unix)]
+                        {
+                            unsafe {
+                                libc::kill(-(child_pid as libc::pid_t), libc::SIGKILL);
+                            }
+                        }
                         let _ = child.kill();
                         let _ = child.wait();
-                        let _ = stdout_handle.join();
-                        let _ = stderr_handle.join();
+                        let _ = stdout_rx.recv_timeout(Duration::from_millis(200));
+                        let _ = stderr_rx.recv_timeout(Duration::from_millis(200));
                         return Err(PublishError::CommandFailed(format!(
                             "publish hook timed out after {:?}",
                             self.timeout
@@ -727,6 +765,12 @@ impl ArtifactPublishTarget for CommandPublishTarget {
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(e) => {
+                    #[cfg(unix)]
+                    {
+                        unsafe {
+                            libc::kill(-(child_pid as libc::pid_t), libc::SIGKILL);
+                        }
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(PublishError::CommandFailed(format!(
@@ -736,8 +780,12 @@ impl ArtifactPublishTarget for CommandPublishTarget {
             }
         };
 
-        let stdout_bytes = stdout_handle.join().unwrap_or_default();
-        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+        let stdout_bytes = stdout_rx
+            .recv_timeout(Duration::from_millis(200))
+            .unwrap_or_default();
+        let stderr_bytes = stderr_rx
+            .recv_timeout(Duration::from_millis(200))
+            .unwrap_or_default();
         let stdout = sanitize_terminal_text(&redact_publish_text(
             &String::from_utf8_lossy(&stdout_bytes),
             parent_token.as_deref(),
@@ -1221,16 +1269,22 @@ mod tests {
         let tmp = tempdir().expect("tmp");
         let bundle = make_sample_bundle(tmp.path());
         let hook_path = tmp.path().join("slow_hook.sh");
-        fs::write(&hook_path, "#!/bin/sh\nsleep 5\n").expect("write slow hook");
+        fs::write(&hook_path, "#!/bin/sh\nsleep 6; true\n").expect("write slow hook");
         let mut perms = fs::metadata(&hook_path).expect("meta").permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&hook_path, perms).expect("chmod");
 
+        let start = Instant::now();
         let err = CommandPublishTarget::new(&hook_path)
             .expect("cmd target")
-            .with_timeout(Duration::from_millis(200))
+            .with_timeout(Duration::from_millis(300))
             .publish(&bundle, &PublishRequest::default())
             .expect_err("must time out");
+        let elapsed = start.elapsed();
         assert!(err.to_string().contains("timed out"));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "process-group kill took too long: {elapsed:?}"
+        );
     }
 }
