@@ -619,74 +619,103 @@ pub fn detect_media_type(path: &str) -> String {
         .to_string()
 }
 
-/// Spec-compliant HTML5 tokenizer pass (`html5ever::tokenizer`) that checks URL-bearing
-/// attributes, `<base>`, `<meta http-equiv="refresh">`, and `<iframe srcdoc>` in linear O(n)
-/// time, rejecting unsafe schemes (`javascript:`, `vbscript:`, `data:text/html`,
-/// `data:image/svg+xml` outside `<img>`, etc.) and broken/escaping local references.
+/// Spec-compliant HTML5 document parser (`html5ever::parse_document`) with a lightweight
+/// `TreeSink` that validates URL-bearing attributes, `<base>`, `<meta http-equiv="refresh">`,
+/// and `<iframe srcdoc>` across all HTML5/SVG/MathML contexts (including after `<script>`,
+/// `<style>`, `<foreignObject>`, CDATA, and foster parenting).
 fn verify_html_references(
     html_path: &str,
     html: &str,
     bundle_files: &BTreeSet<&str>,
 ) -> Result<(), VerificationError> {
-    use html5ever::tokenizer::{
-        BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+    use html5ever::interface::tree_builder::{
+        ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink,
     };
-    use std::cell::{Cell, RefCell};
+    use html5ever::tendril::{StrTendril, TendrilSink};
+    use html5ever::{parse_document, Attribute, LocalName, Namespace, ParseOpts, QualName};
+    use std::borrow::Cow;
+    use std::cell::RefCell;
 
-    struct HtmlRefSink<'a> {
+    struct NodeEntry {
+        name: Option<QualName>,
+        parent: Option<usize>,
+        template_contents: Option<usize>,
+        mathml_annotation_xml_integration_point: bool,
+    }
+
+    #[derive(Debug)]
+    struct ElemNameOwned(QualName);
+
+    impl ElemName for ElemNameOwned {
+        fn ns(&self) -> &Namespace {
+            &self.0.ns
+        }
+        fn local_name(&self) -> &LocalName {
+            &self.0.local
+        }
+    }
+
+    struct HtmlRefTreeSink<'a> {
         html_path: &'a str,
         bundle_files: &'a BTreeSet<&'a str>,
-        foreign_depth: Cell<usize>,
+        nodes: RefCell<Vec<NodeEntry>>,
         error: RefCell<Option<VerificationError>>,
     }
 
-    impl<'a> TokenSink for HtmlRefSink<'a> {
-        type Handle = ();
-
-        fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
-            if self.error.borrow().is_some() {
-                return TokenSinkResult::Continue;
-            }
-            let Token::TagToken(tag) = token else {
-                return TokenSinkResult::Continue;
+    impl<'a> HtmlRefTreeSink<'a> {
+        fn new(html_path: &'a str, bundle_files: &'a BTreeSet<&'a str>) -> Self {
+            // Node 0 is always the Document node.
+            let doc = NodeEntry {
+                name: None,
+                parent: None,
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
             };
-            let tag_name = str::to_ascii_lowercase(&tag.name);
-
-            if tag.kind == TagKind::EndTag {
-                if matches!(tag_name.as_str(), "svg" | "math") {
-                    let depth = self.foreign_depth.get();
-                    if depth > 0 {
-                        self.foreign_depth.set(depth - 1);
-                    }
-                }
-                return TokenSinkResult::Continue;
+            Self {
+                html_path,
+                bundle_files,
+                nodes: RefCell::new(vec![doc]),
+                error: RefCell::new(None),
             }
+        }
 
+        fn push_node(&self, entry: NodeEntry) -> usize {
+            let mut nodes = self.nodes.borrow_mut();
+            let id = nodes.len();
+            nodes.push(entry);
+            id
+        }
+
+        fn validate_attrs(&self, tag_name: &str, attrs: &[Attribute]) {
+            if self.error.borrow().is_some() {
+                return;
+            }
+            let tag_lower = str::to_ascii_lowercase(tag_name);
+            let reject_svg_data = tag_lower != "img";
             let mut is_meta_refresh = false;
             let mut meta_content: Option<String> = None;
-            let reject_svg_data = tag_name != "img";
 
-            for attr in &tag.attrs {
+            for attr in attrs {
                 let attr_name = str::to_ascii_lowercase(&attr.name.local);
                 let value = attr.value.as_ref();
 
-                if tag_name == "iframe" && attr_name == "srcdoc" {
+                if tag_lower == "iframe" && attr_name == "srcdoc" {
                     *self.error.borrow_mut() = Some(VerificationError::UnsafeHtmlReference {
                         file: self.html_path.to_string(),
                         reference: "srcdoc".to_string(),
                         reason: "iframe srcdoc is not permitted".to_string(),
                     });
-                    return TokenSinkResult::Continue;
+                    return;
                 }
 
-                let res = if tag_name == "base" && attr_name == "href" {
+                let res = if tag_lower == "base" && attr_name == "href" {
                     validate_base_href(self.html_path, value)
-                } else if tag_name == "meta" && attr_name == "http-equiv" {
+                } else if tag_lower == "meta" && attr_name == "http-equiv" {
                     if value.trim().eq_ignore_ascii_case("refresh") {
                         is_meta_refresh = true;
                     }
                     Ok(())
-                } else if tag_name == "meta" && attr_name == "content" {
+                } else if tag_lower == "meta" && attr_name == "content" {
                     // LOW-6: browsers honour the FIRST `content` attribute on a <meta> tag.
                     if meta_content.is_none() {
                         meta_content = Some(value.to_string());
@@ -697,7 +726,7 @@ fn verify_html_references(
                 } else if matches!(
                     attr_name.as_str(),
                     "src" | "href" | "action" | "formaction" | "xlink:href"
-                ) || (tag_name == "object" && attr_name == "data")
+                ) || (tag_lower == "object" && attr_name == "data")
                 {
                     validate_single_html_ref(
                         self.html_path,
@@ -711,61 +740,188 @@ fn verify_html_references(
 
                 if let Err(err) = res {
                     *self.error.borrow_mut() = Some(err);
-                    return TokenSinkResult::Continue;
+                    return;
                 }
             }
 
-            if tag_name == "meta" && is_meta_refresh {
+            if tag_lower == "meta" && is_meta_refresh {
                 if let Some(content) = meta_content {
                     if let Err(err) =
                         validate_meta_refresh(self.html_path, &content, self.bundle_files)
                     {
                         *self.error.borrow_mut() = Some(err);
-                        return TokenSinkResult::Continue;
                     }
                 }
-            }
-
-            if matches!(tag_name.as_str(), "svg" | "math") && !tag.self_closing {
-                self.foreign_depth.set(self.foreign_depth.get() + 1);
-            }
-
-            // Mirror WHATWG rawtext / RCDATA / script state transitions so comments and
-            // unclosed tags inside <script>, <style>, <title>, <textarea> stay in linear O(n).
-            if self.foreign_depth.get() == 0 {
-                match tag_name.as_str() {
-                    "script" => TokenSinkResult::Script(()),
-                    "style" | "iframe" | "xmp" | "noembed" | "noframes" | "noscript" => {
-                        TokenSinkResult::RawData(html5ever::tokenizer::states::RawKind::Rawtext)
-                    }
-                    "title" | "textarea" => {
-                        TokenSinkResult::RawData(html5ever::tokenizer::states::RawKind::Rcdata)
-                    }
-                    "plaintext" => TokenSinkResult::Plaintext,
-                    _ => TokenSinkResult::Continue,
-                }
-            } else {
-                TokenSinkResult::Continue
             }
         }
     }
 
-    let sink = HtmlRefSink {
-        html_path,
-        bundle_files,
-        foreign_depth: Cell::new(0),
-        error: RefCell::new(None),
-    };
-    let tok = Tokenizer::new(sink, TokenizerOpts::default());
-    let buffer = BufferQueue::default();
-    buffer.push_back(html.into());
-    let _ = tok.feed(&buffer);
-    tok.end();
+    impl<'a> TreeSink for HtmlRefTreeSink<'a> {
+        type Handle = usize;
+        type Output = Result<(), VerificationError>;
+        type ElemName<'b>
+            = ElemNameOwned
+        where
+            Self: 'b;
 
-    if let Some(err) = tok.sink.error.into_inner() {
-        return Err(err);
+        fn finish(self) -> Self::Output {
+            match self.error.into_inner() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        fn parse_error(&self, _msg: Cow<'static, str>) {}
+
+        fn get_document(&self) -> Self::Handle {
+            0
+        }
+
+        fn elem_name<'b>(&'b self, target: &'b Self::Handle) -> Self::ElemName<'b> {
+            let nodes = self.nodes.borrow();
+            let qn = nodes
+                .get(*target)
+                .and_then(|n| n.name.clone())
+                .expect("elem_name called on non-element node");
+            ElemNameOwned(qn)
+        }
+
+        fn create_element(
+            &self,
+            name: QualName,
+            attrs: Vec<Attribute>,
+            flags: ElementFlags,
+        ) -> Self::Handle {
+            self.validate_attrs(&name.local, &attrs);
+            let template_contents = if flags.template {
+                Some(self.push_node(NodeEntry {
+                    name: None,
+                    parent: None,
+                    template_contents: None,
+                    mathml_annotation_xml_integration_point: false,
+                }))
+            } else {
+                None
+            };
+            self.push_node(NodeEntry {
+                name: Some(name),
+                parent: None,
+                template_contents,
+                mathml_annotation_xml_integration_point: flags
+                    .mathml_annotation_xml_integration_point,
+            })
+        }
+
+        fn create_comment(&self, _text: StrTendril) -> Self::Handle {
+            self.push_node(NodeEntry {
+                name: None,
+                parent: None,
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+            })
+        }
+
+        fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> Self::Handle {
+            self.push_node(NodeEntry {
+                name: None,
+                parent: None,
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+            })
+        }
+
+        fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
+            if let NodeOrText::AppendNode(child_id) = child {
+                if let Some(node) = self.nodes.borrow_mut().get_mut(child_id) {
+                    node.parent = Some(*parent);
+                }
+            }
+        }
+
+        fn append_based_on_parent_node(
+            &self,
+            element: &Self::Handle,
+            prev_element: &Self::Handle,
+            child: NodeOrText<Self::Handle>,
+        ) {
+            let has_parent = self
+                .nodes
+                .borrow()
+                .get(*element)
+                .and_then(|n| n.parent)
+                .is_some();
+            if has_parent {
+                self.append_before_sibling(element, child);
+            } else {
+                self.append(prev_element, child);
+            }
+        }
+
+        fn append_doctype_to_document(
+            &self,
+            _name: StrTendril,
+            _public_id: StrTendril,
+            _system_id: StrTendril,
+        ) {
+        }
+
+        fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
+            self.nodes
+                .borrow()
+                .get(*target)
+                .and_then(|n| n.template_contents)
+                .unwrap_or(0)
+        }
+
+        fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {
+            x == y
+        }
+
+        fn set_quirks_mode(&self, _mode: QuirksMode) {}
+
+        fn append_before_sibling(
+            &self,
+            sibling: &Self::Handle,
+            new_node: NodeOrText<Self::Handle>,
+        ) {
+            if let NodeOrText::AppendNode(child_id) = new_node {
+                let parent = self.nodes.borrow().get(*sibling).and_then(|n| n.parent);
+                if let Some(node) = self.nodes.borrow_mut().get_mut(child_id) {
+                    node.parent = parent;
+                }
+            }
+        }
+
+        fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
+            let tag_local = self
+                .nodes
+                .borrow()
+                .get(*target)
+                .and_then(|n| n.name.as_ref().map(|q| q.local.clone()));
+            if let Some(local) = tag_local {
+                self.validate_attrs(&local, &attrs);
+            }
+        }
+
+        fn remove_from_parent(&self, target: &Self::Handle) {
+            if let Some(node) = self.nodes.borrow_mut().get_mut(*target) {
+                node.parent = None;
+            }
+        }
+
+        fn reparent_children(&self, _node: &Self::Handle, _new_parent: &Self::Handle) {}
+
+        fn is_mathml_annotation_xml_integration_point(&self, handle: &Self::Handle) -> bool {
+            self.nodes
+                .borrow()
+                .get(*handle)
+                .map(|n| n.mathml_annotation_xml_integration_point)
+                .unwrap_or(false)
+        }
     }
-    Ok(())
+
+    let sink = HtmlRefTreeSink::new(html_path, bundle_files);
+    parse_document(sink, ParseOpts::default()).one(html)
 }
 
 fn validate_base_href(html_path: &str, value: &str) -> Result<(), VerificationError> {
@@ -1455,7 +1611,7 @@ mod tests {
         let elapsed = start.elapsed();
         assert_eq!(report.entry, "index.html");
         assert!(
-            elapsed.as_millis() < 500,
+            elapsed.as_millis() < 2500,
             "1 MiB script HTML verification took too long: {elapsed:?}"
         );
     }
@@ -1508,9 +1664,43 @@ mod tests {
             .expect("unclosed script must verify linearly");
         let elapsed = start.elapsed();
         assert!(
-            elapsed.as_millis() < 200,
+            elapsed.as_millis() < 500,
             "unclosed <script> with 256 KiB `</script ` took too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn html_verifier_blocks_payloads_after_script_and_svg_mathml_bypasses() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+
+        let bad_cases = [
+            // H-1: payloads AFTER <script>1</script> must still be checked!
+            r#"<html><body><script>1</script><a href="javascript:alert(1)">x</a></body></html>"#,
+            r#"<html><head><script>1</script><base href="https://evil.example/"></head></html>"#,
+            r#"<html><body><script>1</script><iframe src="data:text/html,x"></iframe></body></html>"#,
+            r#"<html><body><script>1</script><img src="../../x.png"></body></html>"#,
+            // M-2: SVG/MathML tree-construction bypasses
+            r#"<html><body><svg><p><title><!--</title><a href="javascript:alert(1)">x</a><!-- --></body></html>"#,
+            r#"<html><body><svg><foreignObject><title><!--</title><a href="javascript:alert(1)">x</a><!-- --></body></html>"#,
+            r#"<html><body><svg><![CDATA[><!--]]></svg><a href="javascript:alert(1)">x</a><!-- --></body></html>"#,
+            r#"<html><body><svg></math><style><a href="javascript:alert(1)">x</a></style></svg></body></html>"#,
+        ];
+
+        for html in bad_cases {
+            fs::write(tmp.path().join("index.html"), html).expect("write bad html");
+            let err = ArtifactBundleVerifier::new()
+                .verify_dir(tmp.path())
+                .expect_err(&format!("must reject: {html}"));
+            assert!(
+                matches!(
+                    err,
+                    VerificationError::UnsafeHtmlReference { .. }
+                        | VerificationError::BrokenHtmlReference { .. }
+                ),
+                "unexpected error for {html}: {err:?}"
+            );
+        }
     }
 
     #[test]

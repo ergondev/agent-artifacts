@@ -44,7 +44,6 @@ pub struct BundleBuildOptions {
     pub kind: Option<ArtifactKind>,
     pub include_default_theme: bool,
     pub overwrite_theme_files: bool,
-    pub include_hidden: bool,
     pub theme_dir: Option<PathBuf>,
     pub required_capabilities: Vec<String>,
     pub required_catalogue_ids: Vec<String>,
@@ -63,7 +62,6 @@ impl BundleBuildOptions {
             kind: None,
             include_default_theme: true,
             overwrite_theme_files: false,
-            include_hidden: false,
             theme_dir: None,
             required_capabilities: Vec::new(),
             required_catalogue_ids: Vec::new(),
@@ -120,7 +118,8 @@ impl BundleBuilder {
         }
 
         let canonical_src = fs::canonicalize(src_dir)?;
-        let candidate_out = resolve_candidate_out_path(out_dir)?;
+        let candidate_out = resolve_candidate_out_path(out_dir)
+            .map_err(|e| BuilderError::InvalidOutputDir(e.to_string()))?;
 
         // H2 + LOW-4: reject overlapping src_dir <-> out_dir BEFORE creating any parent directories.
         if candidate_out.starts_with(&canonical_src) || canonical_src.starts_with(&candidate_out) {
@@ -150,13 +149,13 @@ impl BundleBuilder {
             }
         }
 
-        // H2: if out_dir exists and is non-empty, ONLY allow replacing a recognised previous
+        // H2: if candidate_out exists and is non-empty, ONLY allow replacing a recognised previous
         // artifact bundle (containing a regular non-symlink artifact-manifest.json).
-        if out_dir.exists() {
-            let mut entries = fs::read_dir(out_dir)?;
+        if candidate_out.exists() {
+            let mut entries = fs::read_dir(&candidate_out)?;
             let is_non_empty = entries.next().is_some();
             if is_non_empty {
-                let manifest_path = out_dir.join(MANIFEST_FILENAME);
+                let manifest_path = candidate_out.join(MANIFEST_FILENAME);
                 let is_bundle = fs::symlink_metadata(&manifest_path)
                     .map(|m| !m.file_type().is_symlink() && m.is_file())
                     .unwrap_or(false);
@@ -172,7 +171,7 @@ impl BundleBuilder {
         // Load optional existing manifest for default metadata fields.
         let existing_manifest = load_existing_manifest(src_dir, &opts.limits)?;
 
-        // Prepare sibling staging directory adjacent to out_dir with mode 0700 on Unix (M8).
+        // Prepare sibling staging directory adjacent to candidate_out with mode 0700 on Unix (M8).
         let stage_parent = candidate_out
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -190,12 +189,12 @@ impl BundleBuilder {
             }
         };
 
-        // Replace out_dir with the verified staging directory.
-        if out_dir.exists() {
+        // Replace candidate_out (same canonical path checked above) with the verified staging directory.
+        if candidate_out.exists() {
             let backup_dir = stage_parent.join(format!(".tmp-artifact-old-{}", Uuid::now_v7()));
-            if fs::rename(out_dir, &backup_dir).is_ok() {
-                if let Err(e) = fs::rename(&stage_dir, out_dir) {
-                    let _ = fs::rename(&backup_dir, out_dir);
+            if fs::rename(&candidate_out, &backup_dir).is_ok() {
+                if let Err(e) = fs::rename(&stage_dir, &candidate_out) {
+                    let _ = fs::rename(&backup_dir, &candidate_out);
                     let _ = fs::remove_dir_all(&stage_dir);
                     return Err(BuilderError::Io(e));
                 }
@@ -208,13 +207,13 @@ impl BundleBuilder {
                     out_dir.display()
                 )));
             }
-        } else if let Err(e) = fs::rename(&stage_dir, out_dir) {
+        } else if let Err(e) = fs::rename(&stage_dir, &candidate_out) {
             let _ = fs::remove_dir_all(&stage_dir);
             return Err(BuilderError::Io(e));
         }
 
         Ok(BundleBuildResult {
-            out_dir: out_dir.to_path_buf(),
+            out_dir: candidate_out,
             manifest,
             report,
             injected_assets,
@@ -241,7 +240,6 @@ impl BundleBuilder {
             stage_dir,
             true,
             false,
-            opts.include_hidden,
             &opts.limits,
             &mut folded_files,
             &mut folded_dirs,
@@ -273,7 +271,6 @@ impl BundleBuilder {
                 stage_dir,
                 false,
                 opts.overwrite_theme_files,
-                opts.include_hidden,
                 &opts.limits,
                 &mut folded_files,
                 &mut folded_dirs,
@@ -461,28 +458,29 @@ fn create_private_dir(path: &Path) -> Result<(), BuilderError> {
     Ok(())
 }
 
-fn normalize_lexical_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 /// Resolves `out_dir` against the deepest existing ancestor without creating any directories.
+/// Rejects `..` (`Component::ParentDir`) so symlinks cannot bypass overlap checks via traversal.
 fn resolve_candidate_out_path(out_dir: &Path) -> std::io::Result<PathBuf> {
+    if out_dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "output directory must not contain '..' path components",
+        ));
+    }
     let abs = if out_dir.is_absolute() {
         out_dir.to_path_buf()
     } else {
         std::env::current_dir()?.join(out_dir)
     };
-    let normalized = normalize_lexical_path(&abs);
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        if !matches!(comp, std::path::Component::CurDir) {
+            normalized.push(comp.as_os_str());
+        }
+    }
     let mut existing = normalized.as_path();
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
     while !existing.exists() {
@@ -518,7 +516,6 @@ fn copy_tree_safe(
     stage_dir: &Path,
     skip_manifest: bool,
     overwrite: bool,
-    include_hidden: bool,
     limits: &VerificationLimits,
     folded_files: &mut BTreeMap<String, String>,
     folded_dirs: &mut BTreeMap<String, String>,
@@ -537,9 +534,7 @@ fn copy_tree_safe(
         .max_depth(limits.max_depth + 1)
         .into_iter()
         // M3 + LOW-3: prune hidden dotfiles/dotdirs BEFORE enforcing the traversal entry cap.
-        .filter_entry(|e| {
-            include_hidden || e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.')
-        })
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
     {
         let dir_entry = entry_res
             .map_err(|e| BuilderError::Io(std::io::Error::other(format!("walkdir error: {e}"))))?;
@@ -572,8 +567,8 @@ fn copy_tree_safe(
             .map_err(|_| BuilderError::InvalidPath(dir_entry.path().display().to_string()))?;
         let raw_rel = rel.to_string_lossy().to_string();
 
-        // M3: skip hidden dotfiles/dotdirs unless explicitly requested.
-        if !include_hidden && is_hidden_rel_path(&raw_rel) {
+        // M3: always skip hidden dotfiles/dotdirs (verifier rejects them unconditionally).
+        if is_hidden_rel_path(&raw_rel) {
             continue;
         }
 
@@ -969,5 +964,29 @@ mod tests {
             !src.path().join("a").exists(),
             "rejected --out must not create parent directories inside src"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builder_rejects_symlink_dotdot_overlap_bypass() {
+        let base = tempdir().expect("base");
+        let src = base.path().join("src");
+        let other = base.path().join("other/d");
+        fs::create_dir_all(&src).expect("mkdir src");
+        fs::create_dir_all(&other).expect("mkdir other/d");
+        fs::write(src.join("index.html"), "<html></html>").expect("write index");
+        fs::write(src.join("keep.txt"), "safe").expect("write keep");
+
+        let link = base.path().join("ln");
+        std::os::unix::fs::symlink(&other, &link).expect("symlink");
+
+        // `ln/../../src` resolves lexically to `other/src` or through symlink to `base/src`.
+        let tricky_out = link.join("../../src");
+        let opts = BundleBuildOptions::new(&src, &tricky_out);
+        let err = BundleBuilder::new()
+            .build(&opts)
+            .expect_err("symlink + '..' out_dir must be rejected");
+        assert!(matches!(err, BuilderError::InvalidOutputDir(_)));
+        assert!(src.join("keep.txt").exists());
     }
 }

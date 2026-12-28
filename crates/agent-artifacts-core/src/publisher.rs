@@ -468,13 +468,26 @@ impl HttpPublishTarget {
             })?
         };
 
-        let location = parsed
-            .get("url")
-            .and_then(Value::as_str)
-            .map(|s| sanitize_terminal_text(&redact_publish_text(s, self.token.as_deref())))
-            .unwrap_or_else(|| {
-                sanitize_terminal_text(&redact_publish_text(endpoint, self.token.as_deref()))
-            });
+        let location = if let Some(raw_url) = parsed.get("url").and_then(Value::as_str) {
+            let sanitized =
+                sanitize_terminal_text(&redact_publish_text(raw_url, self.token.as_deref()));
+            let parsed_url = Url::parse(&sanitized).map_err(|_| {
+                PublishError::HttpClient("server returned invalid publish URL".to_string())
+            })?;
+            if !matches!(parsed_url.scheme(), "http" | "https") {
+                return Err(PublishError::HttpClient(
+                    "server returned publish URL with disallowed scheme".to_string(),
+                ));
+            }
+            if parsed_url.scheme() == "http" && !is_loopback_host(&parsed_url) {
+                return Err(PublishError::HttpClient(
+                    "server returned non-loopback plain HTTP publish URL".to_string(),
+                ));
+            }
+            sanitized
+        } else {
+            sanitize_terminal_text(&redact_publish_text(endpoint, self.token.as_deref()))
+        };
 
         // L1: verify any server-returned digest against the locally verified digest; never overwrite it.
         if let Some(server_digest) = parsed.get("bundleDigest").and_then(Value::as_str) {
@@ -489,25 +502,26 @@ impl HttpPublishTarget {
             }
         }
 
-        let reference = if let Some(ref_val) = parsed.get("reference") {
-            match serde_json::from_value::<ArtifactReference>(ref_val.clone()) {
-                Ok(r) => {
-                    let ref_digest = r.digest.strip_prefix("sha256:").unwrap_or(&r.digest);
-                    if r.id != report.manifest.id
-                        || !ref_digest.eq_ignore_ascii_case(&report.bundle_sha256)
-                    {
-                        return Err(PublishError::HttpClient(
-                            "server returned reference that does not match locally verified artifact id or digest"
-                                .to_string(),
-                        ));
-                    }
-                    r.sanitized()
+        // L-2: verify any server-returned reference matches all locally verified bundle metadata,
+        // and always construct the returned reference strictly from local verified fields + sanitized URL.
+        if let Some(ref_val) = parsed.get("reference") {
+            if let Ok(r) = serde_json::from_value::<ArtifactReference>(ref_val.clone()) {
+                let ref_digest = r.digest.strip_prefix("sha256:").unwrap_or(&r.digest);
+                if r.id != report.manifest.id
+                    || !ref_digest.eq_ignore_ascii_case(&report.bundle_sha256)
+                    || r.entry != report.entry
+                    || r.title != report.manifest.title
+                    || r.size_bytes != report.total_bytes
+                    || r.kind != report.manifest.kind
+                {
+                    return Err(PublishError::HttpClient(
+                        "server returned reference that does not match locally verified bundle metadata"
+                            .to_string(),
+                    ));
                 }
-                Err(_) => default_reference(report, &location),
             }
-        } else {
-            default_reference(report, &location)
-        };
+        }
+        let reference = default_reference(report, &location);
 
         Ok(PublishReceipt {
             artifact_id: report.manifest.id.to_string(),
