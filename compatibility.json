@@ -1,0 +1,35 @@
+{
+  "schemaVersion": "agent-foundry.compatibility.v1",
+  "repository": "ergondev/agent-artifacts",
+  "version": "0.1.0",
+  "nextVersion": "0.2.0",
+  "contracts": {
+    "artifact-manifest-v1": {
+      "schemaVersion": "agent-artifacts.manifest.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/artifact-manifest-v1.schema.json",
+      "specPath": null
+    },
+    "artifact-reference-v1": {
+      "schemaVersion": "agent-artifacts.reference.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/artifact-reference-v1.schema.json",
+      "specPath": null
+    },
+    "compatibility-v1": {
+      "schemaVersion": "agent-foundry.compatibility.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/compatibility-v1.schema.json",
+      "specPath": null
+    }
+  },
+  "peers": {
+    "agent-foundry": {
+      "repository": "ergondev/agent-foundry",
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": [
+        "compatibility-v1"
+      ]
+    }
+  }
+}

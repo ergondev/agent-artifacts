@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-artifacts/schemas/artifact-reference-v1.schema.json",
+  "title": "Artifact Reference (v1)",
+  "description": "Immutable reference to a verified static artifact stored by a host.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "digest", "entry", "title", "kind", "sizeBytes"],
+  "properties": {
+    "schemaVersion": { "const": "agent-artifacts.reference.v1" },
+    "id": { "type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
+    "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "blobKey": { "type": "string", "minLength": 1 },
+    "entry": { "type": "string", "minLength": 1 },
+    "title": { "type": "string", "minLength": 1 },
+    "kind": { "enum": ["singlefile", "bundle"] },
+    "sizeBytes": { "type": "integer", "minimum": 0 },
+    "url": { "type": "string" }
+  }
+}
