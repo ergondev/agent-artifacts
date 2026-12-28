@@ -1,0 +1,155 @@
+/* agent-artifacts generic report layout (MIT)
+ * Composes with artifact-theme.css custom properties.
+ */
+
+.aa-page {
+  width: 100%;
+  max-width: var(--aa-max-width);
+  margin: 0 auto;
+  padding: 2rem 1.25rem 3rem;
+}
+
+.aa-header {
+  padding-bottom: 1.25rem;
+  margin-bottom: 1.5rem;
+  border-bottom: 1px solid var(--aa-border);
+}
+
+.aa-header h1 {
+  font-size: clamp(1.5rem, 2.8vw, 2.15rem);
+  color: var(--aa-text);
+}
+
+.aa-subtitle {
+  margin: 0.35rem 0 0;
+  font-size: 1rem;
+  color: var(--aa-text-muted);
+}
+
+.aa-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.25rem;
+  margin-top: 0.85rem;
+  font-size: 0.85rem;
+  color: var(--aa-text-subtle);
+}
+
+.aa-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 1rem;
+  margin-bottom: 1.5rem;
+}
+
+.aa-card {
+  background-color: var(--aa-surface);
+  border: 1px solid var(--aa-border);
+  border-radius: var(--aa-radius-md);
+  padding: 1.1rem 1.25rem;
+  box-shadow: var(--aa-shadow-sm);
+  margin-bottom: 1.25rem;
+}
+
+.aa-kpi-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--aa-text-subtle);
+  margin-bottom: 0.25rem;
+}
+
+.aa-kpi-value {
+  font-size: 1.6rem;
+  font-weight: 700;
+  color: var(--aa-text);
+  line-height: 1.15;
+}
+
+.aa-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--aa-border);
+  border-radius: var(--aa-radius-md);
+  background-color: var(--aa-surface);
+}
+
+.aa-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid var(--aa-border);
+  background-color: var(--aa-surface-alt);
+  color: var(--aa-text-muted);
+}
+
+.aa-badge--success {
+  color: var(--aa-success);
+  background-color: var(--aa-success-bg);
+  border-color: currentColor;
+}
+
+.aa-badge--warning {
+  color: var(--aa-warning);
+  background-color: var(--aa-warning-bg);
+  border-color: currentColor;
+}
+
+.aa-badge--danger {
+  color: var(--aa-danger);
+  background-color: var(--aa-danger-bg);
+  border-color: currentColor;
+}
+
+.aa-badge--info {
+  color: var(--aa-info);
+  background-color: var(--aa-info-bg);
+  border-color: currentColor;
+}
+
+.aa-callout {
+  padding: 0.9rem 1.1rem;
+  border-left: 4px solid var(--aa-accent);
+  background-color: var(--aa-accent-soft);
+  border-radius: 0 var(--aa-radius-sm) var(--aa-radius-sm) 0;
+  margin-bottom: 1.25rem;
+}
+
+.aa-callout--warning {
+  border-left-color: var(--aa-warning);
+  background-color: var(--aa-warning-bg);
+}
+
+.aa-callout--danger {
+  border-left-color: var(--aa-danger);
+  background-color: var(--aa-danger-bg);
+}
+
+.aa-callout--success {
+  border-left-color: var(--aa-success);
+  background-color: var(--aa-success-bg);
+}
+
+.aa-footer {
+  margin-top: 2.5rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--aa-border);
+  font-size: 0.85rem;
+  color: var(--aa-text-subtle);
+}
+
+@media (max-width: 640px) {
+  .aa-page {
+    padding: 1.25rem 0.9rem 2rem;
+  }
+
+  .aa-card {
+    padding: 0.95rem 1rem;
+  }
+}

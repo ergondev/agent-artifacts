@@ -122,6 +122,13 @@ impl ArtifactBundleVerifier {
         self
     }
 
+    pub fn verify_directory(
+        &self,
+        bundle_dir: &Path,
+    ) -> Result<VerificationReport, VerificationError> {
+        self.verify_dir(bundle_dir)
+    }
+
     pub fn verify_dir(&self, bundle_dir: &Path) -> Result<VerificationReport, VerificationError> {
         let bundle_dir_buf = strip_trailing_slashes(bundle_dir);
         let bundle_dir = bundle_dir_buf.as_path();
@@ -180,6 +187,7 @@ impl ArtifactBundleVerifier {
         let mut folded_files: BTreeMap<String, String> = BTreeMap::new();
         let mut folded_dirs: BTreeMap<String, String> = BTreeMap::new();
         let mut files: Vec<VerifiedFile> = Vec::new();
+        let mut html_texts: Vec<(String, String)> = Vec::new();
         let mut all_script_hashes: BTreeSet<String> = BTreeSet::new();
         let mut all_style_hashes: BTreeSet<String> = BTreeSet::new();
         let mut total_bytes: u64 = 0;
@@ -282,14 +290,11 @@ impl ArtifactBundleVerifier {
             total_bytes = total_bytes.saturating_add(size_bytes);
 
             let sha256 = sha256_hex(&bytes);
-            let media_type = mime_guess::from_path(&normalized_path)
-                .first_or_octet_stream()
-                .essence_str()
-                .to_string();
+            let media_type = detect_media_type(&normalized_path);
 
             let (script_hashes, style_hashes) =
                 if is_html_path(&normalized_path) || media_type == "text/html" {
-                    let text = String::from_utf8_lossy(&bytes);
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
                     let scripts = extract_inline_tag_hashes(&text, "script", true);
                     let styles = extract_inline_tag_hashes(&text, "style", false);
                     for h in &scripts {
@@ -298,6 +303,7 @@ impl ArtifactBundleVerifier {
                     for h in &styles {
                         all_style_hashes.insert(h.clone());
                     }
+                    html_texts.push((normalized_path.clone(), text));
                     (scripts, styles)
                 } else {
                     (Vec::new(), Vec::new())
@@ -340,6 +346,11 @@ impl ArtifactBundleVerifier {
         }
 
         verify_declared_manifest_files(&manifest, &files)?;
+
+        let file_set: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        for (html_path, html_content) in &html_texts {
+            verify_html_references(html_path, html_content, &file_set)?;
+        }
 
         let bundle_sha256 = compute_bundle_digest(&files);
         let ctx = BundleContext {
@@ -550,6 +561,338 @@ fn compute_bundle_digest(files: &[VerifiedFile]) -> String {
 fn is_html_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.ends_with(".html") || lower.ends_with(".htm")
+}
+
+/// Detects an accurate MIME media type for a bundle asset path.
+pub fn detect_media_type(path: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        return "text/html".to_string();
+    }
+    if lower.ends_with(".css") {
+        return "text/css".to_string();
+    }
+    if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        return "text/javascript".to_string();
+    }
+    if lower.ends_with(".json") || lower.ends_with(".map") {
+        return "application/json".to_string();
+    }
+    if lower.ends_with(".svg") {
+        return "image/svg+xml".to_string();
+    }
+    if lower.ends_with(".wasm") {
+        return "application/wasm".to_string();
+    }
+    if lower.ends_with(".woff2") {
+        return "font/woff2".to_string();
+    }
+    if lower.ends_with(".woff") {
+        return "font/woff".to_string();
+    }
+    if lower.ends_with(".md") {
+        return "text/markdown".to_string();
+    }
+    mime_guess::from_path(path)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string()
+}
+
+/// Scans an HTML document for `src` and `href` attributes, rejecting `javascript:` URLs
+/// and verifying that local relative references (including `/assets/...` and `./...`)
+/// resolve inside the bundle root and exist in `bundle_files`.
+fn verify_html_references(
+    html_path: &str,
+    html: &str,
+    bundle_files: &BTreeSet<&str>,
+) -> Result<(), VerificationError> {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        // Skip HTML comments: <!-- ... -->
+        if html[i..].starts_with("<!--") {
+            if let Some(end) = html[i + 4..].find("-->") {
+                i = i + 4 + end + 3;
+                continue;
+            } else {
+                break;
+            }
+        }
+        // Skip closing tags, declarations, processing instructions.
+        if i + 1 >= len || matches!(bytes[i + 1], b'/' | b'!' | b'?') {
+            i += 1;
+            continue;
+        }
+
+        // Parse tag name.
+        let name_start = i + 1;
+        let mut pos = name_start;
+        while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'-') {
+            pos += 1;
+        }
+        if pos == name_start {
+            i += 1;
+            continue;
+        }
+        let tag_name = html[name_start..pos].to_ascii_lowercase();
+
+        // Parse attributes until unquoted '>'.
+        while pos < len {
+            // Skip ASCII whitespace.
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= len {
+                break;
+            }
+            if bytes[pos] == b'>' {
+                pos += 1;
+                break;
+            }
+            if bytes[pos] == b'/' {
+                pos += 1;
+                continue;
+            }
+
+            // Read attribute name.
+            let attr_start = pos;
+            while pos < len
+                && !bytes[pos].is_ascii_whitespace()
+                && !matches!(bytes[pos], b'=' | b'>' | b'/')
+            {
+                pos += 1;
+            }
+            let attr_name = html[attr_start..pos].to_ascii_lowercase();
+
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= len || bytes[pos] != b'=' {
+                continue;
+            }
+            pos += 1; // skip '='
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= len {
+                break;
+            }
+
+            let raw_value = if bytes[pos] == b'"' || bytes[pos] == b'\'' {
+                let quote = bytes[pos];
+                pos += 1;
+                let val_start = pos;
+                while pos < len && bytes[pos] != quote {
+                    pos += 1;
+                }
+                let val = &html[val_start..pos];
+                if pos < len {
+                    pos += 1;
+                }
+                val
+            } else {
+                let val_start = pos;
+                while pos < len && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'>' {
+                    pos += 1;
+                }
+                &html[val_start..pos]
+            };
+
+            if matches!(attr_name.as_str(), "src" | "href") {
+                validate_single_html_ref(html_path, raw_value, bundle_files)?;
+            }
+        }
+
+        // Skip raw text content of <script> and <style> elements so JS/CSS strings are ignored.
+        if tag_name == "script" || tag_name == "style" {
+            let close_needle = format!("</{tag_name}");
+            let lower_rest = html[pos..].to_ascii_lowercase();
+            let mut search_from = 0usize;
+            let mut found_close = false;
+            while let Some(rel) = lower_rest[search_from..].find(&close_needle) {
+                let after = search_from + rel + close_needle.len();
+                let next_ok = lower_rest
+                    .as_bytes()
+                    .get(after)
+                    .map(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+                    .unwrap_or(false);
+                if next_ok {
+                    if let Some(gt) = lower_rest[after..].find('>') {
+                        pos = pos + after + gt + 1;
+                        found_close = true;
+                        break;
+                    }
+                }
+                search_from = after;
+            }
+            if !found_close {
+                break;
+            }
+        }
+
+        i = pos;
+    }
+
+    Ok(())
+}
+
+fn decode_basic_html_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+}
+
+fn validate_single_html_ref(
+    html_path: &str,
+    raw_value: &str,
+    bundle_files: &BTreeSet<&str>,
+) -> Result<(), VerificationError> {
+    let decoded = decode_basic_html_entities(raw_value);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('?') {
+        return Ok(());
+    }
+
+    // Browser scheme normalization strips ASCII whitespace and control characters.
+    let compact_lower: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+
+    if compact_lower.starts_with("javascript:") {
+        return Err(VerificationError::UnsafeHtmlReference {
+            file: html_path.to_string(),
+            reference: trimmed.to_string(),
+            reason: "javascript: URLs are not permitted".to_string(),
+        });
+    }
+
+    // Ignore external and non-bundle schemes.
+    for prefix in [
+        "http://", "https://", "mailto:", "tel:", "data:", "blob:", "//",
+    ] {
+        if compact_lower.starts_with(prefix) {
+            return Ok(());
+        }
+    }
+
+    // Strip #fragment and ?query before path resolution.
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let path_part = without_frag.split('?').next().unwrap_or(without_frag);
+    if path_part.is_empty() {
+        return Ok(());
+    }
+
+    if path_part.contains('\\') || path_part.contains('\0') {
+        return Err(VerificationError::BrokenHtmlReference {
+            file: html_path.to_string(),
+            reference: trimmed.to_string(),
+            reason: "invalid path characters in reference".to_string(),
+        });
+    }
+
+    let resolved = resolve_html_relative_path(html_path, path_part).ok_or_else(|| {
+        VerificationError::BrokenHtmlReference {
+            file: html_path.to_string(),
+            reference: trimmed.to_string(),
+            reason: "reference escapes bundle root".to_string(),
+        }
+    })?;
+
+    if resolved.is_empty() {
+        return Ok(());
+    }
+
+    if bundle_files.contains(resolved.as_str()) {
+        return Ok(());
+    }
+
+    // Also accept directory links that resolve to `<dir>/index.html`.
+    if path_part.ends_with('/') {
+        let index_candidate = format!("{resolved}/index.html");
+        if bundle_files.contains(index_candidate.as_str()) {
+            return Ok(());
+        }
+    }
+
+    // Fallback check for percent-encoded UTF-8 characters (e.g. %20 for spaces).
+    let percent_decoded = percent_decode_utf8(&resolved);
+    if bundle_files.contains(percent_decoded.as_str()) {
+        return Ok(());
+    }
+
+    Err(VerificationError::BrokenHtmlReference {
+        file: html_path.to_string(),
+        reference: trimmed.to_string(),
+        reason: format!("resolved path '{resolved}' does not exist in bundle"),
+    })
+}
+
+fn resolve_html_relative_path(html_path: &str, ref_path: &str) -> Option<String> {
+    let mut stack: Vec<&str> = Vec::new();
+    let rel_input = if let Some(rooted) = ref_path.strip_prefix('/') {
+        rooted
+    } else {
+        if let Some((parent, _)) = html_path.rsplit_once('/') {
+            for seg in parent.split('/') {
+                if !seg.is_empty() {
+                    stack.push(seg);
+                }
+            }
+        }
+        ref_path
+    };
+
+    for seg in rel_input.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop()?;
+        } else {
+            stack.push(seg);
+        }
+    }
+    Some(stack.join("/"))
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Extracts CSP `'sha256-...'` hashes for inline `<script>` or `<style>` elements.
@@ -850,5 +1193,101 @@ mod tests {
             .verify_dir(tmp.path())
             .expect_err("custom rule error");
         assert!(matches!(err, VerificationError::CustomRuleFailed(1)));
+    }
+
+    #[test]
+    fn verifies_valid_html_references_and_ignores_external_and_script_text() {
+        let tmp = tempdir().expect("tempdir");
+        fs::create_dir_all(tmp.path().join("assets")).expect("mkdir assets");
+        fs::create_dir_all(tmp.path().join("pages")).expect("mkdir pages");
+        fs::write(tmp.path().join("assets/theme.css"), "body{}").expect("css");
+        fs::write(tmp.path().join("assets/app.js"), "console.log(1);").expect("js");
+        fs::write(
+            tmp.path().join("pages/about.html"),
+            r#"<!doctype html><html><head><link rel="stylesheet" href="../assets/theme.css"></head><body><a href="/index.html#top">Home</a></body></html>"#,
+        )
+        .expect("about");
+        fs::write(
+            tmp.path().join("index.html"),
+            r##"<!doctype html><html><head>
+            <link rel="stylesheet" href="/assets/theme.css?v=1">
+            <link rel="stylesheet" href="./assets/theme.css">
+            </head><body>
+            <!-- <img src="./nonexistent-comment.png"> -->
+            <a href="https://example.org/docs">Ext</a>
+            <a href="http://example.org">Http</a>
+            <a href="mailto:test@example.org">Mail</a>
+            <a href="tel:+123456">Tel</a>
+            <a href="#section">Frag</a>
+            <img src="data:image/png;base64,AA==">
+            <a href="pages/about.html">About</a>
+            <script src="./assets/app.js"></script>
+            <script>const html = '<a href="./fake-in-js.html">x</a>';</script>
+            </body></html>"##,
+        )
+        .expect("index");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+
+        let report = ArtifactBundleVerifier::new()
+            .verify_directory(tmp.path())
+            .expect("valid refs");
+        assert_eq!(report.entry, "index.html");
+    }
+
+    #[test]
+    fn rejects_broken_and_escaping_html_references() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+        fs::write(
+            tmp.path().join("index.html"),
+            r#"<html><head><link rel="stylesheet" href="./missing.css"></head></html>"#,
+        )
+        .expect("write");
+        let err = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("broken ref");
+        assert!(matches!(err, VerificationError::BrokenHtmlReference { .. }));
+
+        fs::write(
+            tmp.path().join("index.html"),
+            r#"<html><body><img src="../outside.png"></body></html>"#,
+        )
+        .expect("write escaping");
+        let err2 = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("escaping ref");
+        assert!(matches!(
+            err2,
+            VerificationError::BrokenHtmlReference { .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_javascript_href_in_html() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+        fs::write(
+            tmp.path().join("index.html"),
+            r#"<html><body><a href="JaVaScRiPt:alert(1)">Bad</a></body></html>"#,
+        )
+        .expect("write");
+        let err = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("javascript url");
+        assert!(matches!(err, VerificationError::UnsafeHtmlReference { .. }));
+
+        // Also catch obfuscated whitespace/control characters.
+        fs::write(
+            tmp.path().join("index.html"),
+            "<html><body><a href=\"java\tscript:alert(1)\">Bad</a></body></html>",
+        )
+        .expect("write obfuscated");
+        let err2 = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("obfuscated javascript url");
+        assert!(matches!(
+            err2,
+            VerificationError::UnsafeHtmlReference { .. }
+        ));
     }
 }
