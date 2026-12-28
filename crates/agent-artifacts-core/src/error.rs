@@ -38,6 +38,15 @@ pub enum VerificationError {
     #[error("bundle exceeds maximum allowed file count ({actual} > {limit})")]
     TooManyFiles { actual: usize, limit: usize },
 
+    #[error("bundle exceeds maximum allowed directory depth ({actual} > {limit})")]
+    MaxDepthExceeded { actual: usize, limit: usize },
+
+    #[error("manifest file exceeds maximum allowed size ({limit} bytes)")]
+    ManifestTooLarge { limit: u64 },
+
+    #[error("declared manifest file list mismatch: {0}")]
+    ManifestFileMismatch(String),
+
     #[error("singlefile artifact must contain exactly one entry payload file, found {0}")]
     SingleFileExtraAssets(usize),
 
@@ -73,6 +82,12 @@ pub enum StoreError {
 
     #[error("byte limit exceeded while storing bundle ({actual} bytes > {limit} bytes)")]
     ByteLimitExceeded { actual: u64, limit: u64 },
+
+    #[error("integrity mismatch while storing '{path}': {reason}")]
+    IntegrityMismatch { path: String, reason: String },
+
+    #[error("symlinks are not permitted when reading bundle files: {0}")]
+    SymlinkRejected(String),
 
     #[error("I/O error in blob store: {0}")]
     Io(#[from] std::io::Error),

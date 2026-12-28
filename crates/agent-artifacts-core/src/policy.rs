@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +16,7 @@ use crate::viewer::build_strict_csp;
 pub enum PolicyAction {
     Read,
     Write,
+    Publish,
     Delete,
     List,
     Serve,
@@ -110,8 +112,9 @@ pub trait ArtifactPolicyHook: Send + Sync {
 
 /// Default self-hosted policy hook for local usage.
 ///
-/// Allows requests originating from local contexts (`scope` absent or `"local"`)
-/// and always enforces [`SandboxPolicy::strict()`].
+/// **Default-deny:** requires an explicit `peer_ip` entry in `requester_context`
+/// that parses as a loopback [`IpAddr`] (`127.0.0.0/8` or `::1`), and denies any
+/// request with `remote = "true"` or a non-`"local"` `scope`.
 #[derive(Debug, Default, Clone)]
 pub struct LocalOnlyPolicyHook;
 
@@ -124,14 +127,36 @@ impl LocalOnlyPolicyHook {
 impl ArtifactPolicyHook for LocalOnlyPolicyHook {
     fn authorize(&self, request: &PolicyCheckRequest) -> Result<PolicyDecision, HookError> {
         if let Some(remote) = request.requester_context.get("remote") {
-            if remote == "true" {
+            if remote.eq_ignore_ascii_case("true") {
                 return Ok(PolicyDecision::Deny {
                     reason: "LocalOnlyPolicyHook denies remote requests".to_string(),
                 });
             }
         }
+        if let Some(scope) = request.requester_context.get("scope") {
+            if !scope.eq_ignore_ascii_case("local") {
+                return Ok(PolicyDecision::Deny {
+                    reason: format!("LocalOnlyPolicyHook denies scope '{scope}'"),
+                });
+            }
+        }
+        let Some(raw_ip) = request.requester_context.get("peer_ip") else {
+            return Ok(PolicyDecision::Deny {
+                reason: "LocalOnlyPolicyHook requires verified loopback peer_ip".to_string(),
+            });
+        };
+        let Ok(ip) = raw_ip.parse::<IpAddr>() else {
+            return Ok(PolicyDecision::Deny {
+                reason: "LocalOnlyPolicyHook rejected unparseable peer_ip".to_string(),
+            });
+        };
+        if !ip.is_loopback() {
+            return Ok(PolicyDecision::Deny {
+                reason: format!("LocalOnlyPolicyHook denies non-loopback peer_ip '{ip}'"),
+            });
+        }
         Ok(PolicyDecision::Allow {
-            reason: Some("local-only policy".to_string()),
+            reason: Some("verified loopback peer".to_string()),
         })
     }
 
@@ -144,29 +169,79 @@ impl ArtifactPolicyHook for LocalOnlyPolicyHook {
 mod tests {
     use super::*;
 
+    fn req_with_ctx(ctx: Vec<(&str, &str)>, action: PolicyAction) -> PolicyCheckRequest {
+        PolicyCheckRequest {
+            artifact_id: ArtifactId::new("sample-1").expect("valid id"),
+            action,
+            requester_context: ctx
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
     #[test]
-    fn local_only_hook_allows_local_and_denies_remote() {
+    fn local_only_hook_default_denies_missing_or_remote_peer() {
+        let hook = LocalOnlyPolicyHook::new();
+        for action in [
+            PolicyAction::Read,
+            PolicyAction::List,
+            PolicyAction::Publish,
+            PolicyAction::Delete,
+            PolicyAction::Serve,
+        ] {
+            assert!(!hook
+                .authorize(&req_with_ctx(vec![], action))
+                .expect("ok")
+                .is_allowed());
+            assert!(!hook
+                .authorize(&req_with_ctx(vec![("peer_ip", "203.0.113.10")], action))
+                .expect("ok")
+                .is_allowed());
+            assert!(!hook
+                .authorize(&req_with_ctx(vec![("peer_ip", "not-an-ip")], action))
+                .expect("ok")
+                .is_allowed());
+            assert!(!hook
+                .authorize(&req_with_ctx(
+                    vec![("peer_ip", "127.0.0.1"), ("remote", "true")],
+                    action
+                ))
+                .expect("ok")
+                .is_allowed());
+            assert!(!hook
+                .authorize(&req_with_ctx(
+                    vec![("peer_ip", "127.0.0.1"), ("scope", "public")],
+                    action
+                ))
+                .expect("ok")
+                .is_allowed());
+        }
+    }
+
+    #[test]
+    fn local_only_hook_allows_verified_loopback_peer() {
         let hook = LocalOnlyPolicyHook::new();
         let id = ArtifactId::new("sample-1").expect("valid id");
 
-        let local_req = PolicyCheckRequest {
-            artifact_id: id.clone(),
-            action: PolicyAction::Serve,
-            requester_context: BTreeMap::new(),
-        };
-        assert!(hook.authorize(&local_req).expect("ok").is_allowed());
-
-        let mut ctx = BTreeMap::new();
-        ctx.insert("remote".to_string(), "true".to_string());
-        let remote_req = PolicyCheckRequest {
-            artifact_id: id.clone(),
-            action: PolicyAction::Serve,
-            requester_context: ctx,
-        };
-        assert!(!hook.authorize(&remote_req).expect("ok").is_allowed());
+        assert!(hook
+            .authorize(&req_with_ctx(
+                vec![("peer_ip", "127.0.0.1")],
+                PolicyAction::Serve
+            ))
+            .expect("ok")
+            .is_allowed());
+        assert!(hook
+            .authorize(&req_with_ctx(
+                vec![("peer_ip", "::1"), ("scope", "local")],
+                PolicyAction::List
+            ))
+            .expect("ok")
+            .is_allowed());
 
         let profile = hook.sandbox_profile(&id).expect("profile");
         assert_eq!(profile.iframe_sandbox_attr(), "allow-scripts");
         assert!(!profile.allow_same_origin);
+        assert!(profile.csp.contains("sandbox allow-scripts"));
     }
 }

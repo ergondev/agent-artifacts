@@ -31,6 +31,8 @@ pub use verifier::{
     VerificationLimits, VerificationReport, VerifiedFile, MAX_SINGLEFILE_BYTES,
 };
 pub use viewer::{
-    build_sandbox_iframe_html, build_strict_csp, redact_capability_fragment, AssetChannelRequest,
-    AssetChannelResponse, ASSET_PROTOCOL_VERSION,
+    build_sandbox_iframe_html, build_sandbox_iframe_shell, build_strict_csp,
+    encode_url_path_segments, redact_capability_fragment, redact_json_value,
+    sanitize_terminal_text, AssetChannelRequest, AssetChannelResponse, ViewerShellConfig,
+    ViewerShellResponse, ASSET_PROTOCOL_VERSION, MAX_ASSET_RANGE_BYTES,
 };

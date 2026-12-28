@@ -1,10 +1,15 @@
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::CatalogueError;
 use crate::manifest::ArtifactManifest;
+
+/// Maximum catalogue JSON file size (2 MiB).
+pub const MAX_CATALOGUE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -88,8 +93,16 @@ impl ArtifactCatalogueRegistry {
     }
 
     pub fn load_from_json_file(&mut self, path: &Path) -> Result<usize, CatalogueError> {
-        let raw = std::fs::read_to_string(path)?;
-        let entries: Vec<CatalogueEntry> = serde_json::from_str(&raw)?;
+        let file = File::open(path)?;
+        let mut buf = Vec::new();
+        file.take(MAX_CATALOGUE_BYTES + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_CATALOGUE_BYTES {
+            return Err(CatalogueError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("catalogue file exceeds maximum size of {MAX_CATALOGUE_BYTES} bytes"),
+            )));
+        }
+        let entries: Vec<CatalogueEntry> = serde_json::from_slice(&buf)?;
         let mut loaded = 0usize;
         for entry in entries {
             self.register(entry)?;
