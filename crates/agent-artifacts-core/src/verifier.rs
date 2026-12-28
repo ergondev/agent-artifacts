@@ -374,8 +374,9 @@ impl ArtifactBundleVerifier {
         verify_declared_manifest_files(&manifest, &files)?;
 
         let file_set: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        let mut html_budget = BundleHtmlBudget::new();
         for (html_path, html_content) in &html_texts {
-            verify_html_references(html_path, html_content, &file_set)?;
+            verify_html_references(html_path, html_content, &file_set, &mut html_budget)?;
         }
 
         let bundle_sha256 = compute_bundle_digest(&files);
@@ -643,21 +644,41 @@ pub fn detect_media_type(path: &str) -> String {
 
 const HTML_PARSE_CHUNK_BYTES: usize = 512;
 const MAX_HTML_NODES: usize = 20_000;
+const MAX_BUNDLE_HTML_NODES: usize = 50_000;
 const MAX_HTML_DEPTH: usize = 512;
 const MAX_HTML_ATTRS_PER_TAG: usize = 128;
 const MAX_HTML_TOTAL_ATTRS: usize = 50_000;
+const MAX_BUNDLE_HTML_TOTAL_ATTRS: usize = 100_000;
 const MAX_HTML_PARSE_DURATION: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_BUNDLE_HTML_PARSE_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct BundleHtmlBudget {
+    deadline: std::time::Instant,
+    nodes_used: usize,
+    attrs_used: usize,
+}
+
+impl BundleHtmlBudget {
+    fn new() -> Self {
+        Self {
+            deadline: std::time::Instant::now() + MAX_BUNDLE_HTML_PARSE_DURATION,
+            nodes_used: 0,
+            attrs_used: 0,
+        }
+    }
+}
 
 /// Spec-compliant HTML5 document parser (`html5ever::parse_document`) with a lightweight
 /// `TreeSink` that validates URL-bearing attributes, `<base>`, `<meta http-equiv="refresh">`,
 /// `<meta charset>`, `<meta http-equiv="content-type">`, and `<iframe srcdoc>` across all
 /// HTML5/SVG/MathML contexts (including after `<script>`, `<style>`, `<foreignObject>`, CDATA,
-/// and foster parenting), feeding input in small chunks with strict node-count, relink-proof
-/// nesting-depth, attribute-count, and wall-clock deadline caps.
+/// and foster parenting), feeding input in small chunks with strict per-file and bundle-wide
+/// node-count, relink-proof nesting-depth, attribute-count, and wall-clock deadline caps.
 fn verify_html_references(
     html_path: &str,
     html: &str,
     bundle_files: &BTreeSet<&str>,
+    budget: &mut BundleHtmlBudget,
 ) -> Result<(), VerificationError> {
     use html5ever::interface::tree_builder::{
         ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink,
@@ -693,7 +714,9 @@ fn verify_html_references(
         html_path: &'a str,
         bundle_files: &'a BTreeSet<&'a str>,
         nodes: RefCell<Vec<NodeEntry>>,
+        bundle_nodes_used: RefCell<usize>,
         total_attrs: RefCell<usize>,
+        bundle_attrs_used: RefCell<usize>,
         error: Rc<RefCell<Option<VerificationError>>>,
     }
 
@@ -701,6 +724,8 @@ fn verify_html_references(
         fn new(
             html_path: &'a str,
             bundle_files: &'a BTreeSet<&'a str>,
+            bundle_nodes_used: usize,
+            bundle_attrs_used: usize,
             error: Rc<RefCell<Option<VerificationError>>>,
         ) -> Self {
             // Node 0 is always the Document node.
@@ -714,7 +739,9 @@ fn verify_html_references(
                 html_path,
                 bundle_files,
                 nodes: RefCell::new(vec![doc]),
+                bundle_nodes_used: RefCell::new(bundle_nodes_used.saturating_add(1)),
                 total_attrs: RefCell::new(0),
+                bundle_attrs_used: RefCell::new(bundle_attrs_used),
                 error,
             }
         }
@@ -732,14 +759,28 @@ fn verify_html_references(
 
         fn push_node(&self, entry: NodeEntry) -> usize {
             let mut nodes = self.nodes.borrow_mut();
-            if !self.has_error() && nodes.len() >= MAX_HTML_NODES {
+            let mut bundle_nodes = self.bundle_nodes_used.borrow_mut();
+            let next_bundle_nodes = bundle_nodes.saturating_add(1);
+            if !self.has_error()
+                && (nodes.len() >= MAX_HTML_NODES || next_bundle_nodes > MAX_BUNDLE_HTML_NODES)
+            {
+                let reason = if nodes.len() >= MAX_HTML_NODES {
+                    format!("HTML document exceeds maximum node count ({MAX_HTML_NODES})")
+                } else {
+                    format!(
+                        "bundle HTML exceeds maximum total node count ({MAX_BUNDLE_HTML_NODES})"
+                    )
+                };
+                drop(bundle_nodes);
                 drop(nodes);
                 self.set_error(VerificationError::UnsafeHtmlReference {
                     file: self.html_path.to_string(),
                     reference: "dom".to_string(),
-                    reason: format!("HTML document exceeds maximum node count ({MAX_HTML_NODES})"),
+                    reason,
                 });
                 nodes = self.nodes.borrow_mut();
+            } else {
+                *bundle_nodes = next_bundle_nodes;
             }
             let id = nodes.len();
             nodes.push(entry);
@@ -800,15 +841,25 @@ fn verify_html_references(
             }
             {
                 let mut total = self.total_attrs.borrow_mut();
+                let mut bundle_total = self.bundle_attrs_used.borrow_mut();
                 *total = total.saturating_add(attrs.len());
-                if *total > MAX_HTML_TOTAL_ATTRS {
+                *bundle_total = bundle_total.saturating_add(attrs.len());
+                if *total > MAX_HTML_TOTAL_ATTRS || *bundle_total > MAX_BUNDLE_HTML_TOTAL_ATTRS {
+                    let reason = if *total > MAX_HTML_TOTAL_ATTRS {
+                        format!(
+                            "HTML document exceeds maximum total attribute count ({MAX_HTML_TOTAL_ATTRS})"
+                        )
+                    } else {
+                        format!(
+                            "bundle HTML exceeds maximum total attribute count ({MAX_BUNDLE_HTML_TOTAL_ATTRS})"
+                        )
+                    };
+                    drop(bundle_total);
                     drop(total);
                     self.set_error(VerificationError::UnsafeHtmlReference {
                         file: self.html_path.to_string(),
                         reference: "dom".to_string(),
-                        reason: format!(
-                            "HTML document exceeds maximum total attribute count ({MAX_HTML_TOTAL_ATTRS})"
-                        ),
+                        reason,
                     });
                     return;
                 }
@@ -894,7 +945,7 @@ fn verify_html_references(
 
     impl<'a> TreeSink for HtmlRefTreeSink<'a> {
         type Handle = usize;
-        type Output = Result<(), VerificationError>;
+        type Output = Result<(usize, usize), VerificationError>;
         type ElemName<'b>
             = ElemNameOwned
         where
@@ -903,7 +954,10 @@ fn verify_html_references(
         fn finish(self) -> Self::Output {
             match self.error.borrow_mut().take() {
                 Some(err) => Err(err),
-                None => Ok(()),
+                None => Ok((
+                    *self.bundle_nodes_used.borrow(),
+                    *self.bundle_attrs_used.borrow(),
+                )),
             }
         }
 
@@ -1085,9 +1139,22 @@ fn verify_html_references(
         }
     }
 
-    let started = std::time::Instant::now();
+    let file_deadline = (std::time::Instant::now() + MAX_HTML_PARSE_DURATION).min(budget.deadline);
+    if std::time::Instant::now() > file_deadline {
+        return Err(VerificationError::UnsafeHtmlReference {
+            file: html_path.to_string(),
+            reference: "dom".to_string(),
+            reason: "bundle HTML exceeded maximum parse duration".to_string(),
+        });
+    }
     let error = Rc::new(RefCell::new(None));
-    let sink = HtmlRefTreeSink::new(html_path, bundle_files, Rc::clone(&error));
+    let sink = HtmlRefTreeSink::new(
+        html_path,
+        bundle_files,
+        budget.nodes_used,
+        budget.attrs_used,
+        Rc::clone(&error),
+    );
     let mut parser = parse_document(sink, ParseOpts::default());
     let mut offset = 0usize;
     while offset < html.len() {
@@ -1099,7 +1166,7 @@ fn verify_html_references(
         if let Some(err) = error.borrow_mut().take() {
             return Err(err);
         }
-        if started.elapsed() > MAX_HTML_PARSE_DURATION {
+        if std::time::Instant::now() > file_deadline {
             return Err(VerificationError::UnsafeHtmlReference {
                 file: html_path.to_string(),
                 reference: "dom".to_string(),
@@ -1108,7 +1175,10 @@ fn verify_html_references(
         }
         offset = end;
     }
-    parser.finish()
+    let (nodes_used, attrs_used) = parser.finish()?;
+    budget.nodes_used = nodes_used;
+    budget.attrs_used = attrs_used;
+    Ok(())
 }
 
 fn validate_meta_charset(html_path: &str, value: &str) -> Result<(), VerificationError> {

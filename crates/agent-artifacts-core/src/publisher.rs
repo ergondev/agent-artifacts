@@ -469,6 +469,11 @@ impl HttpPublishTarget {
         };
 
         let location = if let Some(raw_url) = parsed.get("url").and_then(Value::as_str) {
+            if raw_url.chars().any(char::is_control) {
+                return Err(PublishError::HttpClient(
+                    "server returned publish URL containing control characters".to_string(),
+                ));
+            }
             if raw_url.contains('\\') {
                 return Err(PublishError::HttpClient(
                     "server returned publish URL containing backslash".to_string(),
@@ -505,7 +510,10 @@ impl HttpPublishTarget {
                     "server returned publish URL with embedded credentials".to_string(),
                 ));
             }
-            parsed_url.as_str().to_string()
+            sanitize_terminal_text(&redact_publish_text(
+                parsed_url.as_str(),
+                self.token.as_deref(),
+            ))
         } else {
             sanitize_terminal_text(&redact_publish_text(endpoint, self.token.as_deref()))
         };
@@ -1317,17 +1325,24 @@ mod tests {
             r#"{"url":"https://ok.example\\@evil.example/"}"#,
             r#"{"url":"https://@evil.example/"}"#,
             r#"{"url":"https://viewer.example/path\\sub"}"#,
+            r#"{"url":"https://v.example/tok\tsecret"}"#,
+            r#"{"url":"https://v.example/tok\nsecret"}"#,
         ] {
             let (bad_url, _rec_b, handle_b) = spawn_mock_server("200 OK", bad_body, 1);
-            let bad_err = HttpPublishTarget::new(&bad_url, None, HttpTargetFormat::Bundle)
-                .expect("target")
-                .publish(&bundle, &PublishRequest::default())
-                .expect_err("must reject backslash/empty-userinfo URL");
+            let bad_err = HttpPublishTarget::new(
+                &bad_url,
+                Some("toksecret".into()),
+                HttpTargetFormat::Bundle,
+            )
+            .expect("target")
+            .publish(&bundle, &PublishRequest::default())
+            .expect_err("must reject backslash/empty-userinfo/control-char URL");
             handle_b.join().expect("server thread");
             assert!(
                 matches!(bad_err, PublishError::HttpClient(_)),
                 "unexpected error for {bad_body}: {bad_err:?}"
             );
+            assert!(!bad_err.to_string().contains("toksecret"));
         }
     }
 
