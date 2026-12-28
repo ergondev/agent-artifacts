@@ -15,4 +15,5 @@ agent-artifacts-core.workspace = true
 axum.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true

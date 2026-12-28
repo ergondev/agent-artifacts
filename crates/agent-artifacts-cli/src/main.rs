@@ -14,10 +14,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use agent_artifacts_core::{
     build_sandbox_iframe_shell, encode_url_path_segments, redact_capability_fragment,
-    redact_json_value, sanitize_terminal_text, ArtifactBlobStore, ArtifactBundleVerifier,
-    ArtifactCatalogueRegistry, ArtifactId, ArtifactPolicyHook, BlobKey, CatalogueKind,
-    LocalFsBlobStore, LocalOnlyPolicyHook, PolicyAction, PolicyCheckRequest, ViewerShellConfig,
-    MAX_ASSET_RANGE_BYTES,
+    redact_json_value, redact_publish_text, sanitize_terminal_text, ArtifactBlobStore,
+    ArtifactBundleVerifier, ArtifactCatalogueRegistry, ArtifactId, ArtifactPolicyHook,
+    ArtifactPublishTarget, BlobKey, BundleBuildOptions, BundleBuilder, CatalogueKind,
+    CommandPublishTarget, HttpPublishTarget, HttpTargetFormat, LocalFsBlobStore,
+    LocalOnlyPolicyHook, LocalStorePublishTarget, PolicyAction, PolicyCheckRequest, PublishRequest,
+    ViewerShellConfig, MANIFEST_FILENAME, MAX_ASSET_RANGE_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -33,10 +35,89 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Build and verify a self-contained static artifact bundle from a source directory.
+    #[command(visible_alias = "pack")]
+    Build {
+        /// Path to the source directory containing HTML/CSS/JS assets.
+        src_dir: PathBuf,
+        /// Output directory for the verified static bundle.
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional artifact identifier (defaults to existing manifest id or folder name).
+        #[arg(long)]
+        id: Option<String>,
+        /// Optional human-readable artifact title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional summary/description for the artifact manifest.
+        #[arg(long)]
+        summary: Option<String>,
+        /// Relative entry HTML path inside the bundle (default: index.html).
+        #[arg(long)]
+        entry: Option<String>,
+        /// Disable injecting the built-in generic theme CSS assets under assets/.
+        #[arg(long)]
+        no_theme: bool,
+        /// Optional read-only theme directory copied into assets/ (fallback: AGENT_ARTIFACTS_THEME_DIR).
+        #[arg(long)]
+        theme_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Preview a verified bundle or raw source directory on loopback with strict CSP and sandbox headers.
+    Preview {
+        /// Path to a verified bundle directory or raw HTML/project directory.
+        dir: PathBuf,
+        /// Loopback address and port to bind (non-loopback addresses are rejected).
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: SocketAddr,
+        /// Disable injecting the built-in generic theme CSS assets when auto-building.
+        #[arg(long)]
+        no_theme: bool,
+        /// Optional read-only theme directory copied into assets/ (fallback: AGENT_ARTIFACTS_THEME_DIR).
+        #[arg(long)]
+        theme_dir: Option<PathBuf>,
+    },
+
     /// Verify a prebuilt static artifact bundle directory and print a JSON report.
     Verify {
         /// Path to the artifact bundle directory containing artifact-manifest.json.
         bundle_dir: PathBuf,
+    },
+
+    /// Verify and publish a static artifact bundle to a local store, HTTP/HTTPS endpoint, or command hook.
+    Publish {
+        /// Path to the verified bundle directory (or raw source dir with --build-if-needed).
+        dir: PathBuf,
+        /// Target URL (https://, loopback http://, or file://) (fallback: AGENT_ARTIFACTS_PUBLISH_URL).
+        #[arg(long)]
+        target: Option<String>,
+        /// Upload format for HTTP/HTTPS targets: bundle (tar.gz) or files (per-file PUT).
+        #[arg(long, value_enum, default_value_t = TargetFormatArg::Bundle)]
+        target_format: TargetFormatArg,
+        /// Optional relative slug/path on the publish target.
+        #[arg(long, visible_alias = "path")]
+        slug: Option<String>,
+        /// LocalFsBlobStore directory for local publishing.
+        #[arg(long)]
+        store_dir: Option<PathBuf>,
+        /// Host publish command executable invoked directly without shell (fallback: AGENT_ARTIFACTS_PUBLISH_CMD).
+        #[arg(long)]
+        publish_cmd: Option<PathBuf>,
+        /// Automatically build a temporary verified bundle if artifact-manifest.json is missing.
+        #[arg(long)]
+        build_if_needed: bool,
+        /// Disable injecting the built-in generic theme CSS assets when auto-building.
+        #[arg(long)]
+        no_theme: bool,
+        /// Optional read-only theme directory copied into assets/ (fallback: AGENT_ARTIFACTS_THEME_DIR).
+        #[arg(long)]
+        theme_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Inspect registered supported/embedded libraries, SDKs, APIs, and tools.
@@ -53,6 +134,21 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: SocketAddr,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum TargetFormatArg {
+    Bundle,
+    Files,
+}
+
+impl From<TargetFormatArg> for HttpTargetFormat {
+    fn from(value: TargetFormatArg) -> Self {
+        match value {
+            TargetFormatArg::Bundle => Self::Bundle,
+            TargetFormatArg::Files => Self::Files,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -125,8 +221,236 @@ async fn main() -> ExitCode {
     }
 }
 
+fn resolve_theme_dir(cli_theme_dir: Option<PathBuf>) -> Option<PathBuf> {
+    if cli_theme_dir.is_some() {
+        return cli_theme_dir;
+    }
+    std::env::var_os("AGENT_ARTIFACTS_THEME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 async fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Commands::Build {
+            src_dir,
+            out,
+            id,
+            title,
+            summary,
+            entry,
+            no_theme,
+            theme_dir,
+            json,
+        } => {
+            let mut opts = BundleBuildOptions::new(&src_dir, &out);
+            opts.id = id;
+            opts.title = title;
+            opts.summary = summary;
+            opts.entry = entry;
+            opts.include_default_theme = !no_theme;
+            opts.theme_dir = resolve_theme_dir(theme_dir);
+
+            let result = BundleBuilder::new()
+                .build(&opts)
+                .map_err(|e| e.to_string())?;
+
+            if json {
+                let mut value = serde_json::json!({
+                    "outDir": result.out_dir,
+                    "artifactId": result.manifest.id.as_str(),
+                    "title": result.manifest.title,
+                    "entry": result.manifest.entry,
+                    "bundleSha256": result.report.bundle_sha256,
+                    "totalBytes": result.report.total_bytes,
+                    "fileCount": result.report.files.len(),
+                    "injectedAssets": result.injected_assets,
+                });
+                redact_json_value(&mut value);
+                let out_json = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+                println!("{out_json}");
+            } else {
+                println!(
+                    "built {} ({}) -> {} ({} files, {} bytes, sha256:{})",
+                    format_cli_text(result.manifest.id.as_str()),
+                    format_cli_text(&result.manifest.entry),
+                    format_cli_text(&result.out_dir.display().to_string()),
+                    result.report.files.len(),
+                    result.report.total_bytes,
+                    &result.report.bundle_sha256[..12.min(result.report.bundle_sha256.len())]
+                );
+            }
+            Ok(())
+        }
+        Commands::Preview {
+            dir,
+            bind,
+            no_theme,
+            theme_dir,
+        } => {
+            if !bind.ip().is_loopback() {
+                return Err(format!(
+                    "refusing to bind non-loopback address {bind}: preview requires loopback"
+                ));
+            }
+            let temp_root = tempfile::tempdir()
+                .map_err(|e| format!("failed to create temporary preview dir: {e}"))?;
+            let store_dir = temp_root.path().join("store");
+            let store = Arc::new(LocalFsBlobStore::open(&store_dir).map_err(|e| e.to_string())?);
+
+            let (bundle_dir, report) = if dir.join(MANIFEST_FILENAME).exists() {
+                let verifier = ArtifactBundleVerifier::new();
+                let r = verifier.verify_dir(&dir).map_err(|e| e.to_string())?;
+                (dir.clone(), r)
+            } else {
+                let staged_bundle = temp_root.path().join("bundle");
+                let mut opts = BundleBuildOptions::new(&dir, &staged_bundle);
+                opts.include_default_theme = !no_theme;
+                opts.theme_dir = resolve_theme_dir(theme_dir);
+                let built = BundleBuilder::new()
+                    .build(&opts)
+                    .map_err(|e| e.to_string())?;
+                (built.out_dir, built.report)
+            };
+
+            let stored = store
+                .put_verified(
+                    &report,
+                    &bundle_dir,
+                    report.total_bytes.saturating_add(1024),
+                )
+                .map_err(|e| e.to_string())?;
+
+            let policy: Arc<dyn ArtifactPolicyHook> = Arc::new(LocalOnlyPolicyHook::new());
+            let listener = tokio::net::TcpListener::bind(bind)
+                .await
+                .map_err(|e| format!("failed to bind {bind}: {e}"))?;
+            let actual_addr = listener
+                .local_addr()
+                .map_err(|e| format!("failed to read local address: {e}"))?;
+            let state = ServerState {
+                store,
+                policy,
+                bound_port: actual_addr.port(),
+                shell_config: ViewerShellConfig::default(),
+            };
+
+            let app = build_router(state);
+            println!(
+                "agent-artifacts preview listening on http://{actual_addr}/view/{}",
+                stored.key
+            );
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+            .map_err(|e| format!("server error: {e}"))?;
+            drop(temp_root);
+            Ok(())
+        }
+        Commands::Publish {
+            dir,
+            target,
+            target_format,
+            slug,
+            store_dir,
+            publish_cmd,
+            build_if_needed,
+            no_theme,
+            theme_dir,
+            json,
+        } => {
+            let env_token = std::env::var("AGENT_ARTIFACTS_PUBLISH_TOKEN")
+                .ok()
+                .filter(|t| !t.trim().is_empty());
+            let resolved_target = target.or_else(|| {
+                std::env::var("AGENT_ARTIFACTS_PUBLISH_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            let resolved_cmd = publish_cmd.or_else(|| {
+                std::env::var_os("AGENT_ARTIFACTS_PUBLISH_CMD")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
+
+            let temp_build = if build_if_needed && !dir.join(MANIFEST_FILENAME).exists() {
+                let tmp = tempfile::tempdir()
+                    .map_err(|e| format!("failed to create temporary build dir: {e}"))?;
+                let staged = tmp.path().join("bundle");
+                let mut opts = BundleBuildOptions::new(&dir, &staged);
+                opts.include_default_theme = !no_theme;
+                opts.theme_dir = resolve_theme_dir(theme_dir);
+                BundleBuilder::new()
+                    .build(&opts)
+                    .map_err(|e| e.to_string())?;
+                Some((tmp, staged))
+            } else {
+                None
+            };
+
+            let publish_dir = temp_build
+                .as_ref()
+                .map(|(_, p)| p.clone())
+                .unwrap_or_else(|| dir.clone());
+
+            let format: HttpTargetFormat = target_format.into();
+            let req = PublishRequest { slug };
+
+            let publisher: Box<dyn ArtifactPublishTarget> = if let Some(cmd) = resolved_cmd {
+                Box::new(CommandPublishTarget::new(cmd).map_err(|e| e.to_string())?)
+            } else if let Some(sd) = store_dir {
+                Box::new(LocalStorePublishTarget::new(sd))
+            } else if let Some(url) = resolved_target {
+                if url.starts_with("file://") {
+                    Box::new(
+                        LocalStorePublishTarget::from_file_uri(&url).map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    Box::new(
+                        HttpPublishTarget::new(&url, env_token.clone(), format).map_err(|e| {
+                            redact_publish_text(&e.to_string(), env_token.as_deref())
+                        })?,
+                    )
+                }
+            } else {
+                return Err(
+                    "no publish target configured: pass --target, --store-dir, or --publish-cmd (or set AGENT_ARTIFACTS_PUBLISH_URL / AGENT_ARTIFACTS_PUBLISH_CMD)"
+                        .to_string(),
+                );
+            };
+
+            let token_for_err = env_token.clone();
+            let receipt =
+                tokio::task::spawn_blocking(move || publisher.publish(&publish_dir, &req))
+                    .await
+                    .map_err(|e| format!("publish task failed: {e}"))?
+                    .map_err(|e| redact_publish_text(&e.to_string(), token_for_err.as_deref()))?;
+
+            drop(temp_build);
+
+            if json {
+                let mut value = serde_json::to_value(&receipt).map_err(|e| e.to_string())?;
+                redact_json_value(&mut value);
+                let out_json = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+                println!("{}", redact_publish_text(&out_json, env_token.as_deref()));
+            } else {
+                println!(
+                    "published {} (sha256:{}) -> {}",
+                    format_cli_text(&receipt.artifact_id),
+                    &receipt.bundle_digest[..12.min(receipt.bundle_digest.len())],
+                    format_cli_text(&redact_publish_text(
+                        &receipt.location,
+                        env_token.as_deref()
+                    ))
+                );
+            }
+            Ok(())
+        }
         Commands::Verify { bundle_dir } => {
             let verifier = ArtifactBundleVerifier::new();
             let report = verifier
@@ -577,5 +901,50 @@ mod tests {
         assert_eq!(parse_range_header("bytes=10-30", 26, 100), Err(())); // out of bounds
         assert_eq!(parse_range_header("bytes=10-", 26, 100), Err(())); // open-ended
         assert_eq!(parse_range_header("bytes=0-1,2-3", 26, 100), Err(())); // multi-range
+    }
+
+    #[test]
+    fn cli_parses_build_pack_preview_and_publish_flags() {
+        let pack_cli = Cli::try_parse_from([
+            "agent-artifacts",
+            "pack",
+            "./src",
+            "--out",
+            "./dist",
+            "--id",
+            "my-report",
+            "--title",
+            "My Report",
+            "--no-theme",
+            "--json",
+        ])
+        .expect("parse pack alias");
+        assert!(matches!(pack_cli.command, Commands::Build { .. }));
+
+        let preview_cli = Cli::try_parse_from([
+            "agent-artifacts",
+            "preview",
+            "./src",
+            "--bind",
+            "127.0.0.1:0",
+        ])
+        .expect("parse preview");
+        assert!(matches!(preview_cli.command, Commands::Preview { .. }));
+
+        let publish_cli = Cli::try_parse_from([
+            "agent-artifacts",
+            "publish",
+            "./dist",
+            "--target",
+            "https://example.org",
+            "--target-format",
+            "files",
+            "--slug",
+            "team/report",
+            "--build-if-needed",
+            "--json",
+        ])
+        .expect("parse publish");
+        assert!(matches!(publish_cli.command, Commands::Publish { .. }));
     }
 }
