@@ -233,7 +233,7 @@ return p.split("/").map(encodeURIComponent).join("/");
 function isValidRange(start,end){{
 if(!Number.isSafeInteger(start)||start<0)return false;
 if(!Number.isSafeInteger(end)||end<start)return false;
-if((end-start)>MAX_RANGE)return false;
+if((end-start+1)>MAX_RANGE)return false;
 return true;
 }}
 function handlePortMessage(pe){{
@@ -245,16 +245,23 @@ if(!isSafePath(msg.path)||!isValidRange(msg.range_start,msg.range_end)){{
 activePort.postMessage({{type:"error",request_id:reqId,code:"invalid_request",message:"invalid asset path or bounded range"}});
 return;
 }}
+const expectedLen=msg.range_end-msg.range_start+1;
+const expectedPrefix="bytes "+msg.range_start+"-"+msg.range_end+"/";
 const url=BASE_URL+encodePath(msg.path);
 const rangeHeader="bytes="+msg.range_start+"-"+msg.range_end;
 fetch(url,{{method:"GET",credentials:"same-origin",headers:{{"Range":rangeHeader}}}}).then(function(res){{
-if(!res.ok){{
-activePort.postMessage({{type:"error",request_id:reqId,code:"fetch_failed",message:"HTTP "+res.status}});
+if(res.status!==206){{
+activePort.postMessage({{type:"error",request_id:reqId,code:"range_not_honored",message:"expected HTTP 206, got "+res.status}});
+return;
+}}
+const contentRange=res.headers.get("content-range")||"";
+if(!contentRange.startsWith(expectedPrefix)){{
+activePort.postMessage({{type:"error",request_id:reqId,code:"invalid_content_range",message:"mismatched Content-Range header"}});
 return;
 }}
 return res.arrayBuffer().then(function(buf){{
-if(buf.byteLength>MAX_RANGE+1){{
-activePort.postMessage({{type:"error",request_id:reqId,code:"too_large",message:"response exceeded max range bytes"}});
+if(buf.byteLength>MAX_RANGE||buf.byteLength>expectedLen){{
+activePort.postMessage({{type:"error",request_id:reqId,code:"too_large",message:"response exceeded requested range bytes"}});
 return;
 }}
 activePort.postMessage({{type:"asset_chunk",request_id:reqId,path:msg.path,content_type:res.headers.get("content-type")||"application/octet-stream",offset:msg.range_start,byte_length:buf.byteLength,buffer:buf}},[buf]);
@@ -521,9 +528,10 @@ mod tests {
             .contains("if(initialized||!frame.contentWindow)return;"));
         assert!(shell.html.contains("agent_artifacts_init"));
         assert!(shell.html.contains("res.arrayBuffer()"));
+        assert!(shell.html.contains("if(res.status!==206)"));
         assert!(shell
             .html
-            .contains("if((end-start)>MAX_RANGE)return false;"));
+            .contains("if((end-start+1)>MAX_RANGE)return false;"));
         assert!(shell.html.contains(&shell.frame_challenge));
         assert!(shell.csp.contains("frame-src https://sandbox.example"));
         assert!(shell.csp.contains("script-src 'sha256-"));

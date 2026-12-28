@@ -122,7 +122,7 @@ fn call_tool(
     registry: &ArtifactCatalogueRegistry,
     policy: &dyn ArtifactPolicyHook,
 ) -> Result<Value, String> {
-    let payload = match name {
+    let mut payload = match name {
         "artifacts_catalogue_list" => {
             let kind = match arguments.get("kind") {
                 None => None,
@@ -168,6 +168,9 @@ fn call_tool(
         }
         other => return Err(format!("unknown tool: {other}")),
     };
+
+    // Redact BEFORE serializing to pretty JSON so content[0].text stays valid JSON.
+    redact_json_value(&mut payload);
 
     Ok(json!({
         "content": [
@@ -324,7 +327,7 @@ fn main() -> ExitCode {
         Err(msg) => {
             eprintln!(
                 "error: {}",
-                sanitize_terminal_text(&redact_capability_fragment(&msg))
+                redact_capability_fragment(&sanitize_terminal_text(&msg))
             );
             return ExitCode::FAILURE;
         }
@@ -358,7 +361,7 @@ fn main() -> ExitCode {
             Err(e) => {
                 eprintln!(
                     "error: stdin read failure: {}",
-                    sanitize_terminal_text(&redact_capability_fragment(&e.to_string()))
+                    redact_capability_fragment(&sanitize_terminal_text(&e.to_string()))
                 );
                 return ExitCode::FAILURE;
             }
@@ -436,6 +439,17 @@ mod tests {
         assert!(serialized.contains("demo-sdk"));
         assert!(!serialized.contains("leaked-token"));
         assert!(!serialized.contains("#k="));
+
+        // Verify content[0].text parses as valid JSON with #k= already redacted.
+        let text = resp.result.as_ref().expect("result")["content"][0]["text"]
+            .as_str()
+            .expect("text string");
+        let parsed_text: Value =
+            serde_json::from_str(text).expect("content[0].text must be valid JSON");
+        assert_eq!(
+            parsed_text["entries"][0]["docsUrl"].as_str(),
+            Some("https://example.org/docs")
+        );
 
         let policy_res = call_tool(
             "artifacts_describe_sandbox_policy",

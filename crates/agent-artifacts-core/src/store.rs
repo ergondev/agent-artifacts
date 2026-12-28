@@ -332,6 +332,12 @@ fn copy_verified_streaming(
     already_copied: u64,
 ) -> Result<u64, StoreError> {
     let mut src = open_no_follow(src_path)?;
+    if !src.metadata()?.is_file() {
+        return Err(StoreError::IntegrityMismatch {
+            path: rel_path.to_string(),
+            reason: "source path is not a regular file".to_string(),
+        });
+    }
     let mut dst = File::create(dst_path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];

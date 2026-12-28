@@ -464,11 +464,20 @@ pub fn unicode_case_fold(input: &str) -> String {
     folded.nfc().collect()
 }
 
-/// Strips trailing path separators so `symlink_metadata` inspects the symlink itself
-/// rather than resolving through a trailing slash on Unix.
+/// Strips trailing path separators and `.` segments so `symlink_metadata` inspects
+/// the symlink itself rather than resolving through `link/` or `link/.` on Unix.
 pub(crate) fn strip_trailing_slashes(path: &Path) -> PathBuf {
     let raw = path.as_os_str().to_string_lossy();
-    let trimmed = raw.trim_end_matches('/');
+    let mut trimmed = raw.as_ref();
+    loop {
+        let next = trimmed.trim_end_matches('/');
+        if let Some(without_dot) = next.strip_suffix("/.") {
+            trimmed = without_dot;
+            continue;
+        }
+        trimmed = next;
+        break;
+    }
     if trimmed.is_empty() && !raw.is_empty() {
         PathBuf::from("/")
     } else {
@@ -476,14 +485,14 @@ pub(crate) fn strip_trailing_slashes(path: &Path) -> PathBuf {
     }
 }
 
-/// Opens a file without following symlinks on Unix platforms using `libc::O_NOFOLLOW`.
+/// Opens a file without following symlinks and in non-blocking mode on Unix platforms.
 pub(crate) fn open_no_follow(path: &Path) -> Result<File, std::io::Error> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     options.open(path)
 }
@@ -759,11 +768,16 @@ mod tests {
         let link = holder.path().join("linkdir");
         std::os::unix::fs::symlink(real.path(), &link).expect("symlink");
         let with_slash = PathBuf::from(format!("{}/", link.display()));
-
         let err = ArtifactBundleVerifier::new()
             .verify_dir(&with_slash)
             .expect_err("trailing slash symlink root");
         assert!(matches!(err, VerificationError::SymlinkRejected(_)));
+
+        let with_dot = PathBuf::from(format!("{}/.", link.display()));
+        let err_dot = ArtifactBundleVerifier::new()
+            .verify_dir(&with_dot)
+            .expect_err("trailing dot symlink root");
+        assert!(matches!(err_dot, VerificationError::SymlinkRejected(_)));
     }
 
     #[test]

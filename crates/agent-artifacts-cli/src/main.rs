@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, Path as AxumPath, Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
@@ -17,6 +17,7 @@ use agent_artifacts_core::{
     redact_json_value, sanitize_terminal_text, ArtifactBlobStore, ArtifactBundleVerifier,
     ArtifactCatalogueRegistry, ArtifactId, ArtifactPolicyHook, BlobKey, CatalogueKind,
     LocalFsBlobStore, LocalOnlyPolicyHook, PolicyAction, PolicyCheckRequest, ViewerShellConfig,
+    MAX_ASSET_RANGE_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -98,12 +99,23 @@ struct ServerState {
 }
 
 fn format_cli_text(input: &str) -> String {
-    sanitize_terminal_text(&redact_capability_fragment(input))
+    redact_capability_fragment(&sanitize_terminal_text(input))
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(err) => {
+            let rendered = format_cli_text(&err.to_string());
+            if err.use_stderr() {
+                eprint!("{rendered}");
+            } else {
+                print!("{rendered}");
+            }
+            return ExitCode::from(err.exit_code().min(u8::MAX as i32) as u8);
+        }
+    };
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
@@ -323,6 +335,7 @@ async fn viewer_handler(
 async fn asset_handler(
     State(state): State<ServerState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers_in: HeaderMap,
     AxumPath((raw_key, asset_path)): AxumPath<(String, String)>,
 ) -> Response {
     let key = match BlobKey::parse(&raw_key) {
@@ -355,13 +368,48 @@ async fn asset_handler(
     let Some(file_meta) = bundle.files.iter().find(|f| f.path == asset_path) else {
         return (StatusCode::NOT_FOUND, "asset not found").into_response();
     };
-    let bytes = match state.store.read_range(&key, &asset_path, 0, None) {
-        Ok(b) => b,
-        Err(e) => return (StatusCode::NOT_FOUND, e.to_string()).into_response(),
-    };
+    let total_size = file_meta.size_bytes;
 
-    let mut response = (StatusCode::OK, bytes).into_response();
+    let (status, content_range, bytes) =
+        if let Some(raw_range) = headers_in.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            match parse_range_header(raw_range, total_size, MAX_ASSET_RANGE_BYTES) {
+                Ok((start, end)) => {
+                    let len = end.saturating_sub(start).saturating_add(1);
+                    let data = match state.store.read_range(&key, &asset_path, start, Some(len)) {
+                        Ok(b) => b,
+                        Err(e) => return (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+                    };
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        Some(format!("bytes {start}-{end}/{total_size}")),
+                        data,
+                    )
+                }
+                Err(()) => {
+                    let mut resp = (StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable")
+                        .into_response();
+                    if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
+                        resp.headers_mut().insert(header::CONTENT_RANGE, val);
+                    }
+                    return resp;
+                }
+            }
+        } else {
+            let data = match state.store.read_range(&key, &asset_path, 0, None) {
+                Ok(b) => b,
+                Err(e) => return (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+            };
+            (StatusCode::OK, None, data)
+        };
+
+    let mut response = (status, bytes).into_response();
     let headers = response.headers_mut();
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(cr) = content_range {
+        if let Ok(val) = HeaderValue::from_str(&cr) {
+            headers.insert(header::CONTENT_RANGE, val);
+        }
+    }
     if let Ok(val) = HeaderValue::from_str(&file_meta.media_type) {
         headers.insert(header::CONTENT_TYPE, val);
     }
@@ -374,6 +422,31 @@ async fn asset_handler(
         headers.insert(header::CONTENT_SECURITY_POLICY, val);
     }
     response
+}
+
+/// Parses a single bounded HTTP `Range: bytes=<start>-<end>` header.
+fn parse_range_header(raw: &str, total_size: u64, max_range_bytes: u64) -> Result<(u64, u64), ()> {
+    let spec = raw.trim().strip_prefix("bytes=").ok_or(())?;
+    if spec.contains(',') {
+        return Err(());
+    }
+    let (start_s, end_s) = spec.split_once('-').ok_or(())?;
+    if start_s.is_empty() || end_s.is_empty() {
+        return Err(());
+    }
+    let start: u64 = start_s.trim().parse().map_err(|_| ())?;
+    let end: u64 = end_s.trim().parse().map_err(|_| ())?;
+    if total_size == 0 || start >= total_size || end < start || end >= total_size {
+        return Err(());
+    }
+    let len = end
+        .checked_sub(start)
+        .and_then(|d| d.checked_add(1))
+        .ok_or(())?;
+    if len > max_range_bytes {
+        return Err(());
+    }
+    Ok((start, end))
 }
 
 /// Composes inline script/style hashes into `policy_csp` without dropping any directive
@@ -478,5 +551,18 @@ mod tests {
     fn format_cli_text_redacts_secrets_and_ansi() {
         let out = format_cli_text("ok \x1b[31mhttps://a.example/x#k=secret\x1b[0m");
         assert_eq!(out, "ok https://a.example/x");
+
+        let ctrl = format_cli_text("bad https://a.example/x#k\x07=SECRET");
+        assert_eq!(ctrl, "bad https://a.example/x");
+    }
+
+    #[test]
+    fn parse_range_header_enforces_bounds_and_cap() {
+        assert_eq!(parse_range_header("bytes=10-14", 26, 100), Ok((10, 14)));
+        assert_eq!(parse_range_header("bytes=0-4", 5, 5), Ok((0, 4)));
+        assert_eq!(parse_range_header("bytes=0-5", 10, 5), Err(())); // inclusive len 6 > 5
+        assert_eq!(parse_range_header("bytes=10-30", 26, 100), Err(())); // out of bounds
+        assert_eq!(parse_range_header("bytes=10-", 26, 100), Err(())); // open-ended
+        assert_eq!(parse_range_header("bytes=0-1,2-3", 26, 100), Err(())); // multi-range
     }
 }
