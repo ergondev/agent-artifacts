@@ -31,10 +31,10 @@ pub use policy::{
     SandboxPolicy,
 };
 pub use publisher::{
-    pack_deterministic_tar_gz, redact_publish_text, validate_http_endpoint, validate_slug,
-    ArtifactPublishTarget, CommandPublishTarget, HttpPublishTarget, HttpTargetFormat,
-    LocalStorePublishTarget, PublishReceipt, PublishRequest, HEADER_ARTIFACT_DIGEST,
-    HEADER_ARTIFACT_SLUG, HEADER_S3_META_SHA256,
+    pack_deterministic_tar_gz, redact_publish_text, url_origin_key, validate_http_endpoint,
+    validate_slug, ArtifactPublishTarget, CommandPublishTarget, HttpPublishTarget,
+    HttpTargetFormat, LocalStorePublishTarget, PublishReceipt, PublishRequest,
+    HEADER_ARTIFACT_DIGEST, HEADER_ARTIFACT_SLUG, HEADER_S3_META_SHA256,
 };
 pub use store::{ArtifactBlobStore, BlobKey, LocalFsBlobStore, StoredBundle};
 pub use verifier::{

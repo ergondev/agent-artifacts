@@ -508,6 +508,22 @@ pub(crate) fn open_no_follow(path: &Path) -> Result<File, std::io::Error> {
     options.open(path)
 }
 
+/// Resolves `rel_path` beneath `root` verifying that no ancestor or leaf component is a symlink.
+pub(crate) fn resolve_no_symlink_components(
+    root: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, VerificationError> {
+    let mut current = root.to_path_buf();
+    for segment in rel_path.split('/') {
+        current.push(segment);
+        let meta = fs::symlink_metadata(&current)?;
+        if meta.file_type().is_symlink() {
+            return Err(VerificationError::SymlinkRejected(rel_path.to_string()));
+        }
+    }
+    Ok(current)
+}
+
 fn read_bounded(file: File, max_bytes: u64) -> Result<Vec<u8>, std::io::Error> {
     let mut buf = Vec::new();
     let limit = max_bytes.saturating_add(1);
@@ -599,9 +615,9 @@ pub fn detect_media_type(path: &str) -> String {
         .to_string()
 }
 
-/// Scans an HTML document for `src` and `href` attributes, rejecting `javascript:` URLs
-/// and verifying that local relative references (including `/assets/...` and `./...`)
-/// resolve inside the bundle root and exist in `bundle_files`.
+/// Linear O(n) single-pass HTML scanner that checks URL-bearing attributes, `<base>`,
+/// `<meta http-equiv="refresh">`, and `<iframe srcdoc>`, rejecting unsafe schemes
+/// (`javascript:`, `vbscript:`, `data:text/html`, etc.) and broken/escaping local references.
 fn verify_html_references(
     html_path: &str,
     html: &str,
@@ -616,14 +632,37 @@ fn verify_html_references(
             i += 1;
             continue;
         }
-        // Skip HTML comments: <!-- ... -->
-        if html[i..].starts_with("<!--") {
-            if let Some(end) = html[i + 4..].find("-->") {
-                i = i + 4 + end + 3;
+        // HTML5 comments: handle <!-->, <!--->, -->, and --!> in linear O(n).
+        if bytes[i..].starts_with(b"<!--") {
+            let mut pos = i + 4;
+            if pos < len && bytes[pos] == b'>' {
+                i = pos + 1;
                 continue;
-            } else {
+            }
+            if pos + 1 < len && bytes[pos] == b'-' && bytes[pos + 1] == b'>' {
+                i = pos + 2;
+                continue;
+            }
+            let mut found = false;
+            while pos < len {
+                if bytes[pos] == b'-' && pos + 1 < len && bytes[pos + 1] == b'-' {
+                    if pos + 2 < len && bytes[pos + 2] == b'>' {
+                        i = pos + 3;
+                        found = true;
+                        break;
+                    }
+                    if pos + 3 < len && bytes[pos + 2] == b'!' && bytes[pos + 3] == b'>' {
+                        i = pos + 4;
+                        found = true;
+                        break;
+                    }
+                }
+                pos += 1;
+            }
+            if !found {
                 break;
             }
+            continue;
         }
         // Skip closing tags, declarations, processing instructions.
         if i + 1 >= len || matches!(bytes[i + 1], b'/' | b'!' | b'?') {
@@ -643,9 +682,11 @@ fn verify_html_references(
         }
         let tag_name = html[name_start..pos].to_ascii_lowercase();
 
+        let mut is_meta_refresh = false;
+        let mut meta_content: Option<String> = None;
+
         // Parse attributes until unquoted '>'.
         while pos < len {
-            // Skip ASCII whitespace.
             while pos < len && bytes[pos].is_ascii_whitespace() {
                 pos += 1;
             }
@@ -661,7 +702,6 @@ fn verify_html_references(
                 continue;
             }
 
-            // Read attribute name.
             let attr_start = pos;
             while pos < len
                 && !bytes[pos].is_ascii_whitespace()
@@ -674,63 +714,105 @@ fn verify_html_references(
             while pos < len && bytes[pos].is_ascii_whitespace() {
                 pos += 1;
             }
-            if pos >= len || bytes[pos] != b'=' {
-                continue;
-            }
-            pos += 1; // skip '='
-            while pos < len && bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            if pos >= len {
-                break;
-            }
 
-            let raw_value = if bytes[pos] == b'"' || bytes[pos] == b'\'' {
-                let quote = bytes[pos];
-                pos += 1;
-                let val_start = pos;
-                while pos < len && bytes[pos] != quote {
+            let raw_value = if pos < len && bytes[pos] == b'=' {
+                pos += 1; // skip '='
+                while pos < len && bytes[pos].is_ascii_whitespace() {
                     pos += 1;
                 }
-                let val = &html[val_start..pos];
-                if pos < len {
-                    pos += 1;
+                if pos >= len {
+                    break;
                 }
-                val
+                if bytes[pos] == b'"' || bytes[pos] == b'\'' {
+                    let quote = bytes[pos];
+                    pos += 1;
+                    let val_start = pos;
+                    while pos < len && bytes[pos] != quote {
+                        pos += 1;
+                    }
+                    let val = &html[val_start..pos];
+                    if pos < len {
+                        pos += 1;
+                    }
+                    val
+                } else {
+                    let val_start = pos;
+                    while pos < len && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'>' {
+                        pos += 1;
+                    }
+                    &html[val_start..pos]
+                }
             } else {
-                let val_start = pos;
-                while pos < len && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'>' {
-                    pos += 1;
-                }
-                &html[val_start..pos]
+                ""
             };
 
-            if matches!(attr_name.as_str(), "src" | "href") {
+            if tag_name == "iframe" && attr_name == "srcdoc" {
+                return Err(VerificationError::UnsafeHtmlReference {
+                    file: html_path.to_string(),
+                    reference: "srcdoc".to_string(),
+                    reason: "iframe srcdoc is not permitted".to_string(),
+                });
+            }
+
+            if tag_name == "base" && attr_name == "href" {
+                validate_base_href(html_path, raw_value)?;
+            } else if tag_name == "meta" && attr_name == "http-equiv" {
+                let decoded = decode_html_char_refs(raw_value);
+                if decoded.trim().eq_ignore_ascii_case("refresh") {
+                    is_meta_refresh = true;
+                }
+            } else if tag_name == "meta" && attr_name == "content" {
+                meta_content = Some(raw_value.to_string());
+            } else if attr_name == "srcset" {
+                validate_srcset(html_path, raw_value, bundle_files)?;
+            } else if matches!(
+                attr_name.as_str(),
+                "src" | "href" | "action" | "formaction" | "xlink:href"
+            ) || (tag_name == "object" && attr_name == "data")
+            {
                 validate_single_html_ref(html_path, raw_value, bundle_files)?;
             }
         }
 
-        // Skip raw text content of <script> and <style> elements so JS/CSS strings are ignored.
+        if tag_name == "meta" && is_meta_refresh {
+            if let Some(content) = meta_content {
+                validate_meta_refresh(html_path, &content, bundle_files)?;
+            }
+        }
+
+        // Skip raw text content of <script> and <style> elements in linear O(n) time
+        // (zero allocation / no full-slice lowercasing).
         if tag_name == "script" || tag_name == "style" {
-            let close_needle = format!("</{tag_name}");
-            let lower_rest = html[pos..].to_ascii_lowercase();
-            let mut search_from = 0usize;
+            let needle: &[u8] = if tag_name == "script" {
+                b"</script"
+            } else {
+                b"</style"
+            };
+            let nlen = needle.len();
             let mut found_close = false;
-            while let Some(rel) = lower_rest[search_from..].find(&close_needle) {
-                let after = search_from + rel + close_needle.len();
-                let next_ok = lower_rest
-                    .as_bytes()
-                    .get(after)
-                    .map(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
-                    .unwrap_or(false);
-                if next_ok {
-                    if let Some(gt) = lower_rest[after..].find('>') {
-                        pos = pos + after + gt + 1;
-                        found_close = true;
-                        break;
+            while pos + nlen <= len {
+                if bytes[pos] == b'<'
+                    && bytes[pos + 1] == b'/'
+                    && bytes[pos..pos + nlen].eq_ignore_ascii_case(needle)
+                {
+                    let after = pos + nlen;
+                    let next_ok = bytes
+                        .get(after)
+                        .map(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+                        .unwrap_or(false);
+                    if next_ok {
+                        let mut gt = after;
+                        while gt < len && bytes[gt] != b'>' {
+                            gt += 1;
+                        }
+                        if gt < len {
+                            pos = gt + 1;
+                            found_close = true;
+                            break;
+                        }
                     }
                 }
-                search_from = after;
+                pos += 1;
             }
             if !found_close {
                 break;
@@ -743,14 +825,155 @@ fn verify_html_references(
     Ok(())
 }
 
-fn decode_basic_html_entities(input: &str) -> String {
-    input
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
+fn validate_base_href(html_path: &str, raw_value: &str) -> Result<(), VerificationError> {
+    let decoded = decode_html_char_refs(raw_value);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let compact_lower: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if compact_lower.contains(':') || compact_lower.starts_with("//") {
+        return Err(VerificationError::UnsafeHtmlReference {
+            file: html_path.to_string(),
+            reference: trimmed.to_string(),
+            reason: "external or scheme-bearing <base href> is not permitted".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_srcset(
+    html_path: &str,
+    raw_value: &str,
+    bundle_files: &BTreeSet<&str>,
+) -> Result<(), VerificationError> {
+    let decoded = decode_html_char_refs(raw_value);
+    for candidate in decoded.split(',') {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let url_part = trimmed.split_ascii_whitespace().next().unwrap_or("");
+        if !url_part.is_empty() {
+            validate_single_html_ref(html_path, url_part, bundle_files)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_meta_refresh(
+    html_path: &str,
+    raw_content: &str,
+    bundle_files: &BTreeSet<&str>,
+) -> Result<(), VerificationError> {
+    let decoded = decode_html_char_refs(raw_content);
+    for part in decoded.split(';') {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("url=") {
+            let offset = trimmed.len() - rest.len();
+            let raw_url = trimmed[offset..]
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'');
+            if !raw_url.is_empty() {
+                validate_single_html_ref(html_path, raw_url, bundle_files)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Single-pass HTML character reference decoder covering decimal (`&#NNN;`),
+/// hexadecimal (`&#xHHH;`), and common named references (including `&colon;`, `&tab;`, `&newline;`).
+fn decode_html_char_refs(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] != b'&' {
+            let ch = input[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        // Look ahead up to 16 bytes for ';' (HTML5 numeric refs can also omit ';' in URLs).
+        if i + 1 < len && bytes[i + 1] == b'#' {
+            let mut pos = i + 2;
+            let is_hex = pos < len && (bytes[pos] == b'x' || bytes[pos] == b'X');
+            if is_hex {
+                pos += 1;
+            }
+            let digit_start = pos;
+            while pos < len
+                && pos - digit_start < 8
+                && if is_hex {
+                    bytes[pos].is_ascii_hexdigit()
+                } else {
+                    bytes[pos].is_ascii_digit()
+                }
+            {
+                pos += 1;
+            }
+            if pos > digit_start {
+                let digits = &input[digit_start..pos];
+                let radix = if is_hex { 16 } else { 10 };
+                if let Ok(code) = u32::from_str_radix(digits, radix) {
+                    if let Some(ch) = char::from_u32(code) {
+                        out.push(ch);
+                        i = if pos < len && bytes[pos] == b';' {
+                            pos + 1
+                        } else {
+                            pos
+                        };
+                        continue;
+                    }
+                }
+            }
+        } else {
+            let mut end = i + 1;
+            while end < len && end - (i + 1) <= 12 && bytes[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            if end > i + 1 && end < len && bytes[end] == b';' {
+                let name = &input[i + 1..end];
+                let replacement = match name.to_ascii_lowercase().as_str() {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "colon" => Some(':'),
+                    "tab" => Some('\t'),
+                    "newline" => Some('\n'),
+                    "sol" => Some('/'),
+                    "bsol" => Some('\\'),
+                    "period" => Some('.'),
+                    "semi" => Some(';'),
+                    _ => None,
+                };
+                if let Some(ch) = replacement {
+                    out.push(ch);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+
+        out.push('&');
+        i += 1;
+    }
+
+    out
 }
 
 fn validate_single_html_ref(
@@ -758,7 +981,7 @@ fn validate_single_html_ref(
     raw_value: &str,
     bundle_files: &BTreeSet<&str>,
 ) -> Result<(), VerificationError> {
-    let decoded = decode_basic_html_entities(raw_value);
+    let decoded = decode_html_char_refs(raw_value);
     let trimmed = decoded.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('?') {
         return Ok(());
@@ -771,18 +994,34 @@ fn validate_single_html_ref(
         .map(|c| c.to_ascii_lowercase())
         .collect();
 
-    if compact_lower.starts_with("javascript:") {
+    if compact_lower.starts_with("javascript:") || compact_lower.starts_with("vbscript:") {
         return Err(VerificationError::UnsafeHtmlReference {
             file: html_path.to_string(),
             reference: trimmed.to_string(),
-            reason: "javascript: URLs are not permitted".to_string(),
+            reason: "executable script URL scheme is not permitted".to_string(),
         });
     }
 
+    if let Some(rest) = compact_lower.strip_prefix("data:") {
+        let media = rest.split([';', ',']).next().unwrap_or("");
+        if matches!(
+            media,
+            "" | "text/html"
+                | "application/xhtml+xml"
+                | "text/javascript"
+                | "application/javascript"
+        ) {
+            return Err(VerificationError::UnsafeHtmlReference {
+                file: html_path.to_string(),
+                reference: trimmed.to_string(),
+                reason: format!("unsafe data: media type '{media}' is not permitted"),
+            });
+        }
+        return Ok(());
+    }
+
     // Ignore external and non-bundle schemes.
-    for prefix in [
-        "http://", "https://", "mailto:", "tel:", "data:", "blob:", "//",
-    ] {
+    for prefix in ["http://", "https://", "mailto:", "tel:", "blob:", "//"] {
         if compact_lower.starts_with(prefix) {
             return Ok(());
         }
@@ -795,7 +1034,9 @@ fn validate_single_html_ref(
         return Ok(());
     }
 
-    if path_part.contains('\\') || path_part.contains('\0') {
+    // Percent-decode BEFORE traversal and path validation so %2e%2e and %5c cannot bypass checks.
+    let decoded_path = percent_decode_utf8(path_part);
+    if decoded_path.contains('\\') || decoded_path.contains('\0') {
         return Err(VerificationError::BrokenHtmlReference {
             file: html_path.to_string(),
             reference: trimmed.to_string(),
@@ -803,7 +1044,7 @@ fn validate_single_html_ref(
         });
     }
 
-    let resolved = resolve_html_relative_path(html_path, path_part).ok_or_else(|| {
+    let resolved = resolve_html_relative_path(html_path, &decoded_path).ok_or_else(|| {
         VerificationError::BrokenHtmlReference {
             file: html_path.to_string(),
             reference: trimmed.to_string(),
@@ -820,17 +1061,11 @@ fn validate_single_html_ref(
     }
 
     // Also accept directory links that resolve to `<dir>/index.html`.
-    if path_part.ends_with('/') {
+    if decoded_path.ends_with('/') {
         let index_candidate = format!("{resolved}/index.html");
         if bundle_files.contains(index_candidate.as_str()) {
             return Ok(());
         }
-    }
-
-    // Fallback check for percent-encoded UTF-8 characters (e.g. %20 for spaces).
-    let percent_decoded = percent_decode_utf8(&resolved);
-    if bundle_files.contains(percent_decoded.as_str()) {
-        return Ok(());
     }
 
     Err(VerificationError::BrokenHtmlReference {
@@ -1289,5 +1524,84 @@ mod tests {
             err2,
             VerificationError::UnsafeHtmlReference { .. }
         ));
+    }
+
+    #[test]
+    fn html_verifier_blocks_entities_data_html_formaction_srcdoc_comments_and_pct_traversal() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+
+        let bad_cases = [
+            // HTML entity encoded javascript:
+            r#"<html><body><a href="&#106;avascript:alert(1)">x</a></body></html>"#,
+            r#"<html><body><a href="java&#x09;script&colon;alert(1)">x</a></body></html>"#,
+            // vbscript: and data:text/html
+            r#"<html><body><a href="vbscript:msgbox(1)">x</a></body></html>"#,
+            r#"<html><body><iframe src="data:text/html,<script>alert(1)</script>"></iframe></body></html>"#,
+            // formaction / action / object data / iframe srcdoc
+            r#"<html><body><button formaction="javascript:alert(1)">go</button></body></html>"#,
+            r#"<html><body><iframe srcdoc="<script>alert(1)</script>"></iframe></body></html>"#,
+            r#"<html><body><object data="javascript:alert(1)"></object></body></html>"#,
+            // HTML5 abrupt comment endings exposing dangerous link
+            r#"<html><body><!--><a href="javascript:alert(1)">x</a></body></html>"#,
+            r#"<html><body><!--comment--!><a href="javascript:alert(1)">x</a></body></html>"#,
+            // External base href and meta refresh
+            r#"<html><head><base href="https://evil.example/"></head></html>"#,
+            r#"<html><head><meta http-equiv="refresh" content="0;url=javascript:alert(1)"></head></html>"#,
+            // Percent-encoded traversal
+            r#"<html><body><img src="%2e%2e/outside.png"></body></html>"#,
+        ];
+
+        for html in bad_cases {
+            fs::write(tmp.path().join("index.html"), html).expect("write bad html");
+            let err = ArtifactBundleVerifier::new()
+                .verify_dir(tmp.path())
+                .expect_err(&format!("must reject: {html}"));
+            assert!(
+                matches!(
+                    err,
+                    VerificationError::UnsafeHtmlReference { .. }
+                        | VerificationError::BrokenHtmlReference { .. }
+                ),
+                "unexpected error for {html}: {err:?}"
+            );
+        }
+
+        // Decoy file containing '&' must not allow encoded javascript: bypass.
+        fs::write(tmp.path().join("decoy&file.html"), "<html></html>").expect("decoy");
+        fs::write(
+            tmp.path().join("index.html"),
+            r#"<html><body><a href="&#106;avascript:alert(1)">decoy</a></body></html>"#,
+        )
+        .expect("write decoy bypass");
+        assert!(matches!(
+            ArtifactBundleVerifier::new().verify_dir(tmp.path()),
+            Err(VerificationError::UnsafeHtmlReference { .. })
+        ));
+    }
+
+    #[test]
+    fn html_verifier_is_linear_on_1mib_script_tags() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+        let mut html = String::with_capacity(1_100_000);
+        html.push_str("<!doctype html><html><body>");
+        let chunk = "<script>/* padding */ const x = 1;</script>\n";
+        while html.len() < 1_024 * 1024 {
+            html.push_str(chunk);
+        }
+        html.push_str("</body></html>");
+        fs::write(tmp.path().join("index.html"), &html).expect("write 1mb html");
+
+        let start = std::time::Instant::now();
+        let report = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect("verify 1mb html");
+        let elapsed = start.elapsed();
+        assert_eq!(report.entry, "index.html");
+        assert!(
+            elapsed.as_millis() < 500,
+            "1 MiB script HTML verification took too long: {elapsed:?}"
+        );
     }
 }

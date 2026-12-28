@@ -9,10 +9,10 @@ use agent_artifacts_core::viewer::{
     redact_capability_fragment, redact_json_value, sanitize_terminal_text,
 };
 use agent_artifacts_core::{
-    redact_publish_text, ArtifactBundleVerifier, ArtifactCatalogueRegistry, ArtifactId,
-    ArtifactPolicyHook, ArtifactPublishTarget, BundleBuildOptions, BundleBuilder, CatalogueKind,
-    CommandPublishTarget, HttpPublishTarget, HttpTargetFormat, LocalOnlyPolicyHook,
-    LocalStorePublishTarget, PublishRequest,
+    redact_publish_text, url_origin_key, validate_http_endpoint, ArtifactBundleVerifier,
+    ArtifactCatalogueRegistry, ArtifactId, ArtifactPolicyHook, ArtifactPublishTarget,
+    BundleBuildOptions, BundleBuilder, CatalogueKind, CommandPublishTarget, HttpPublishTarget,
+    HttpTargetFormat, LocalOnlyPolicyHook, LocalStorePublishTarget, PublishRequest,
 };
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -225,6 +225,41 @@ fn redact_token_in_json(value: &mut Value, token: &str) {
     }
 }
 
+/// H1: never allow a client-supplied target to receive the server's bearer token
+/// unless `AGENT_ARTIFACTS_PUBLISH_URL` is configured and its normalized origin matches.
+fn enforce_target_origin_for_token(
+    client_target: Option<&str>,
+    env_target: Option<&str>,
+    env_token: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(ct) = client_target {
+        if !ct.starts_with("file://") {
+            if let Some(et) = env_target {
+                let parsed_client = validate_http_endpoint(ct)
+                    .map_err(|e| redact_publish_text(&e.to_string(), env_token))?;
+                let parsed_env = validate_http_endpoint(et)
+                    .map_err(|e| redact_publish_text(&e.to_string(), env_token))?;
+                let client_origin = url_origin_key(&parsed_client);
+                let env_origin = url_origin_key(&parsed_env);
+                if client_origin.is_none() || client_origin != env_origin {
+                    return Err(
+                        "refusing client-supplied target whose origin does not match AGENT_ARTIFACTS_PUBLISH_URL"
+                            .to_string(),
+                    );
+                }
+            } else if env_token.is_some() {
+                return Err(
+                    "refusing client-supplied target when AGENT_ARTIFACTS_PUBLISH_TOKEN is set without AGENT_ARTIFACTS_PUBLISH_URL"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(Some(ct.to_string()))
+    } else {
+        Ok(env_target.map(ToString::to_string))
+    }
+}
+
 fn call_tool(
     name: &str,
     arguments: &Value,
@@ -310,11 +345,10 @@ fn call_tool(
                 .ok_or_else(|| "missing required argument 'bundleDir'".to_string())?;
             let slug = optional_string_arg(arguments, "slug")?;
             let store_dir = optional_string_arg(arguments, "storeDir")?.map(PathBuf::from);
-            let target_url = optional_string_arg(arguments, "target")?.or_else(|| {
-                std::env::var("AGENT_ARTIFACTS_PUBLISH_URL")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
+            let client_target = optional_string_arg(arguments, "target")?;
+            let env_target = std::env::var("AGENT_ARTIFACTS_PUBLISH_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
             let format = match optional_string_arg(arguments, "targetFormat")?.as_deref() {
                 None | Some("bundle") => HttpTargetFormat::Bundle,
                 Some("files") => HttpTargetFormat::Files,
@@ -327,6 +361,12 @@ fn call_tool(
             let env_token = std::env::var("AGENT_ARTIFACTS_PUBLISH_TOKEN")
                 .ok()
                 .filter(|t| !t.trim().is_empty());
+
+            let target_url = enforce_target_origin_for_token(
+                client_target.as_deref(),
+                env_target.as_deref(),
+                env_token.as_deref(),
+            )?;
 
             let server_cmd = std::env::var_os("AGENT_ARTIFACTS_PUBLISH_CMD")
                 .filter(|v| !v.is_empty())
@@ -897,5 +937,43 @@ mod tests {
         )
         .expect_err("must reject client token");
         assert!(err_tok.contains("AGENT_ARTIFACTS_PUBLISH_TOKEN"));
+    }
+
+    #[test]
+    fn mcp_publish_refuses_hostile_target_origin_when_server_token_is_set() {
+        // Different origin with both env URL and token set -> refused.
+        let err = enforce_target_origin_for_token(
+            Some("https://evil.example/publish"),
+            Some("https://trusted.example"),
+            Some("super-secret-token"),
+        )
+        .expect_err("hostile origin must be refused");
+        assert!(err.contains("AGENT_ARTIFACTS_PUBLISH_URL"));
+
+        // Different port -> refused.
+        assert!(enforce_target_origin_for_token(
+            Some("https://trusted.example:8443/v1"),
+            Some("https://trusted.example"),
+            Some("super-secret-token"),
+        )
+        .is_err());
+
+        // Client target when token is set without pinned env URL -> refused.
+        let err2 = enforce_target_origin_for_token(
+            Some("https://evil.example"),
+            None,
+            Some("super-secret-token"),
+        )
+        .expect_err("unpinned target with token must be refused");
+        assert!(err2.contains("AGENT_ARTIFACTS_PUBLISH_TOKEN"));
+
+        // Same origin (including explicit default port 443) -> allowed.
+        let ok = enforce_target_origin_for_token(
+            Some("https://trusted.example:443/subpath"),
+            Some("https://trusted.example"),
+            Some("super-secret-token"),
+        )
+        .expect("matching origin allowed");
+        assert_eq!(ok.as_deref(), Some("https://trusted.example:443/subpath"));
     }
 }

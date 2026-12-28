@@ -12,9 +12,9 @@ use crate::manifest::{
     ArtifactId, ArtifactKind, ArtifactManifest, ManifestFile, ARTIFACT_MANIFEST_SCHEMA_VERSION,
 };
 use crate::verifier::{
-    detect_media_type, open_no_follow, sha256_hex, strip_trailing_slashes, unicode_case_fold,
-    validate_and_normalize_posix_path, ArtifactBundleVerifier, VerificationLimits,
-    VerificationReport, MANIFEST_FILENAME,
+    detect_media_type, open_no_follow, resolve_no_symlink_components, sha256_hex,
+    strip_trailing_slashes, unicode_case_fold, validate_and_normalize_posix_path,
+    ArtifactBundleVerifier, VerificationLimits, VerificationReport, MANIFEST_FILENAME,
 };
 
 const DEFAULT_ARTIFACT_THEME_CSS: &str = include_str!("../assets/artifact-theme.css");
@@ -44,6 +44,7 @@ pub struct BundleBuildOptions {
     pub kind: Option<ArtifactKind>,
     pub include_default_theme: bool,
     pub overwrite_theme_files: bool,
+    pub include_hidden: bool,
     pub theme_dir: Option<PathBuf>,
     pub required_capabilities: Vec<String>,
     pub required_catalogue_ids: Vec<String>,
@@ -62,6 +63,7 @@ impl BundleBuildOptions {
             kind: None,
             include_default_theme: true,
             overwrite_theme_files: false,
+            include_hidden: false,
             theme_dir: None,
             required_capabilities: Vec::new(),
             required_catalogue_ids: Vec::new(),
@@ -129,30 +131,68 @@ impl BundleBuilder {
             std::env::current_dir()?.join(out_dir)
         };
         let parent_for_canon = abs_out.parent().unwrap_or_else(|| Path::new("."));
-        if parent_for_canon.exists() {
+        let candidate_out = if parent_for_canon.exists() {
             let canon_parent = fs::canonicalize(parent_for_canon)?;
-            let candidate = match abs_out.file_name() {
+            match abs_out.file_name() {
                 Some(name) => canon_parent.join(name),
                 None => canon_parent,
-            };
-            if candidate.starts_with(&canonical_src) {
-                return Err(BuilderError::OutputInsideSource(
-                    out_dir.display().to_string(),
-                ));
+            }
+        } else {
+            abs_out.clone()
+        };
+
+        // H2: reject overlapping src_dir <-> out_dir in BOTH directions.
+        if candidate_out.starts_with(&canonical_src) || canonical_src.starts_with(&candidate_out) {
+            return Err(BuilderError::OutputInsideSource(
+                out_dir.display().to_string(),
+            ));
+        }
+
+        // H2: also reject overlapping theme_dir <-> out_dir in BOTH directions.
+        if let Some(ref theme_dir_raw) = opts.theme_dir {
+            let theme_dir_buf = strip_trailing_slashes(theme_dir_raw);
+            if let Ok(canon_theme) = fs::canonicalize(&theme_dir_buf) {
+                if candidate_out.starts_with(&canon_theme)
+                    || canon_theme.starts_with(&candidate_out)
+                {
+                    return Err(BuilderError::InvalidOutputDir(format!(
+                        "output directory {} overlaps with theme directory",
+                        out_dir.display()
+                    )));
+                }
+            }
+        }
+
+        // H2: if out_dir exists and is non-empty, ONLY allow replacing a recognised previous
+        // artifact bundle (containing a regular non-symlink artifact-manifest.json).
+        if out_dir.exists() {
+            let mut entries = fs::read_dir(out_dir)?;
+            let is_non_empty = entries.next().is_some();
+            if is_non_empty {
+                let manifest_path = out_dir.join(MANIFEST_FILENAME);
+                let is_bundle = fs::symlink_metadata(&manifest_path)
+                    .map(|m| !m.file_type().is_symlink() && m.is_file())
+                    .unwrap_or(false);
+                if !is_bundle {
+                    return Err(BuilderError::InvalidOutputDir(format!(
+                        "refusing to replace non-empty directory {} without a regular {MANIFEST_FILENAME}",
+                        out_dir.display()
+                    )));
+                }
             }
         }
 
         // Load optional existing manifest for default metadata fields.
         let existing_manifest = load_existing_manifest(src_dir, &opts.limits)?;
 
-        // Prepare sibling staging directory adjacent to out_dir.
+        // Prepare sibling staging directory adjacent to out_dir with mode 0700 on Unix (M8).
         let stage_parent = abs_out
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(stage_parent)?;
         let stage_dir = stage_parent.join(format!(".tmp-artifact-build-{}", Uuid::now_v7()));
-        fs::create_dir_all(&stage_dir)?;
+        create_private_dir(&stage_dir)?;
 
         let result = self.build_into_stage(src_dir, &stage_dir, opts, existing_manifest.as_ref());
         let (manifest, injected_assets, report) = match result {
@@ -214,6 +254,7 @@ impl BundleBuilder {
             stage_dir,
             true,
             false,
+            opts.include_hidden,
             &opts.limits,
             &mut folded_files,
             &mut folded_dirs,
@@ -245,6 +286,7 @@ impl BundleBuilder {
                 stage_dir,
                 false,
                 opts.overwrite_theme_files,
+                opts.include_hidden,
                 &opts.limits,
                 &mut folded_files,
                 &mut folded_dirs,
@@ -409,8 +451,31 @@ fn load_existing_manifest(
             },
         ));
     }
-    let parsed: ArtifactManifest = serde_json::from_slice(&bytes)?;
+    // L4: never echo raw manifest contents in parse error messages.
+    let parsed: ArtifactManifest = serde_json::from_slice(&bytes).map_err(|e| {
+        BuilderError::Verification(VerificationError::InvalidManifest(format!(
+            "JSON error at line {} column {}",
+            e.line(),
+            e.column()
+        )))
+    })?;
     Ok(Some(parsed))
+}
+
+fn create_private_dir(path: &Path) -> Result<(), BuilderError> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    Ok(())
+}
+
+fn is_hidden_rel_path(rel_path: &str) -> bool {
+    rel_path.split('/').any(|seg| seg.starts_with('.'))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -420,6 +485,7 @@ fn copy_tree_safe(
     stage_dir: &Path,
     skip_manifest: bool,
     overwrite: bool,
+    include_hidden: bool,
     limits: &VerificationLimits,
     folded_files: &mut BTreeMap<String, String>,
     folded_dirs: &mut BTreeMap<String, String>,
@@ -428,6 +494,10 @@ fn copy_tree_safe(
     mut injected: Option<&mut Vec<String>>,
 ) -> Result<(), BuilderError> {
     let mut entries = Vec::new();
+    let max_entries = limits
+        .max_file_count
+        .saturating_mul(4)
+        .max(limits.max_file_count);
     for entry_res in WalkDir::new(root)
         .follow_links(false)
         .min_depth(1)
@@ -443,6 +513,15 @@ fn copy_tree_safe(
                 },
             ));
         }
+        // L6: enforce traversal cap during WalkDir before buffering unbounded entries.
+        if entries.len() >= max_entries {
+            return Err(BuilderError::Verification(
+                VerificationError::TooManyFiles {
+                    actual: entries.len() + 1,
+                    limit: limits.max_file_count,
+                },
+            ));
+        }
         entries.push(dir_entry);
     }
     entries.sort_by(|a, b| a.path().cmp(b.path()));
@@ -455,13 +534,18 @@ fn copy_tree_safe(
             .map_err(|_| BuilderError::InvalidPath(dir_entry.path().display().to_string()))?;
         let raw_rel = rel.to_string_lossy().to_string();
 
+        // M3: skip hidden dotfiles/dotdirs unless explicitly requested.
+        if !include_hidden && is_hidden_rel_path(&raw_rel) {
+            continue;
+        }
+
         if file_type.is_symlink() {
             return Err(BuilderError::SymlinkRejected(raw_rel));
         }
 
         let rel_norm = validate_path_for_builder(&raw_rel)?;
         let target_rel = if prefix.is_empty() {
-            rel_norm
+            rel_norm.clone()
         } else {
             format!("{prefix}/{rel_norm}")
         };
@@ -515,7 +599,9 @@ fn copy_tree_safe(
         }
 
         let remaining = limits.max_total_bytes.saturating_sub(*total_bytes);
-        let src_file = open_no_follow(dir_entry.path())?;
+        // L6: check every ancestor component for symlinks before opening.
+        let safe_src_path = resolve_no_symlink_components(root, &rel_norm)?;
+        let src_file = open_no_follow(&safe_src_path)?;
         if !src_file.metadata()?.is_file() {
             return Err(BuilderError::UnsupportedFileType(target_norm));
         }
@@ -749,5 +835,59 @@ mod tests {
             .build(&opts)
             .expect_err("nested output");
         assert!(matches!(err, BuilderError::OutputInsideSource(_)));
+    }
+
+    #[test]
+    fn builder_rejects_output_ancestor_of_source_and_non_bundle_existing_dir() {
+        let parent = tempdir().expect("parent");
+        let src = parent.path().join("src");
+        fs::create_dir_all(&src).expect("mkdir src");
+        fs::write(src.join("index.html"), "<html></html>").expect("html");
+
+        // out_dir is an ancestor of src_dir -> must refuse!
+        let opts = BundleBuildOptions::new(&src, parent.path());
+        let err = BundleBuilder::new()
+            .build(&opts)
+            .expect_err("out_dir ancestor of src");
+        assert!(matches!(err, BuilderError::OutputInsideSource(_)));
+
+        // out_dir overlaps theme_dir -> must refuse!
+        let theme_parent = tempdir().expect("theme_parent");
+        let theme = theme_parent.path().join("theme");
+        fs::create_dir_all(&theme).expect("mkdir theme");
+        let mut opts_theme = BundleBuildOptions::new(&src, theme_parent.path());
+        opts_theme.theme_dir = Some(theme);
+        let err_theme = BundleBuilder::new()
+            .build(&opts_theme)
+            .expect_err("out_dir overlaps theme_dir");
+        assert!(matches!(err_theme, BuilderError::InvalidOutputDir(_)));
+
+        // out_dir exists, is non-empty, and has NO artifact-manifest.json -> must refuse!
+        let unrelated = tempdir().expect("unrelated");
+        fs::write(unrelated.path().join("important.txt"), "do not wipe").expect("important");
+        let opts_unrel = BundleBuildOptions::new(&src, unrelated.path());
+        let err_unrel = BundleBuilder::new()
+            .build(&opts_unrel)
+            .expect_err("unrelated existing out_dir");
+        assert!(matches!(err_unrel, BuilderError::InvalidOutputDir(_)));
+        assert!(unrelated.path().join("important.txt").exists());
+    }
+
+    #[test]
+    fn builder_skips_hidden_dotfiles_by_default() {
+        let src = tempdir().expect("src");
+        let out_parent = tempdir().expect("out_parent");
+        let out = out_parent.path().join("dist");
+
+        fs::write(src.path().join("index.html"), "<html></html>").expect("html");
+        fs::write(src.path().join(".env"), "SECRET=123").expect("env");
+        fs::create_dir_all(src.path().join(".git")).expect("mkdir .git");
+        fs::write(src.path().join(".git/config"), "[core]").expect("git config");
+
+        let opts = BundleBuildOptions::new(src.path(), &out);
+        let res = BundleBuilder::new().build(&opts).expect("build");
+        assert!(!out.join(".env").exists());
+        assert!(!out.join(".git").exists());
+        assert!(!res.report.files.iter().any(|f| f.path.starts_with('.')));
     }
 }

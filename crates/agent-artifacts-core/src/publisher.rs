@@ -3,13 +3,15 @@ use std::fs;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use flate2::write::GzEncoder;
 use flate2::{Compression, GzBuilder};
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, Response};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+use reqwest::redirect::Policy as RedirectPolicy;
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,15 +21,19 @@ use crate::error::PublishError;
 use crate::manifest::{ArtifactReference, ARTIFACT_REFERENCE_SCHEMA_VERSION};
 use crate::store::{ArtifactBlobStore, LocalFsBlobStore};
 use crate::verifier::{
-    open_no_follow, strip_trailing_slashes, validate_and_normalize_posix_path,
-    ArtifactBundleVerifier, VerificationLimits, VerificationReport,
+    open_no_follow, resolve_no_symlink_components, sha256_hex, strip_trailing_slashes,
+    validate_and_normalize_posix_path, ArtifactBundleVerifier, VerificationLimits,
+    VerificationReport,
 };
-use crate::viewer::{encode_url_path_segments, redact_capability_fragment};
+use crate::viewer::{encode_url_path_segments, redact_capability_fragment, sanitize_terminal_text};
 
 pub const HEADER_ARTIFACT_DIGEST: &str = "x-artifact-digest";
 pub const HEADER_ARTIFACT_SLUG: &str = "x-artifact-slug";
 pub const HEADER_S3_META_SHA256: &str = "x-amz-meta-sha256";
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 120;
+const MAX_HTTP_RESPONSE_BYTES: u64 = 1024 * 1024;
+const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 60;
+const MAX_HOOK_OUTPUT_BYTES: u64 = 64 * 1024;
 
 /// Upload mode for [`HttpPublishTarget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -105,7 +111,8 @@ pub fn redact_publish_text(input: &str, token: Option<&str>) -> String {
 }
 
 /// Validates an HTTP publish endpoint URL: allows `https://` for any host and `http://`
-/// strictly for loopback hosts (`127.0.0.1`, `localhost`, `[::1]`).
+/// strictly for loopback hosts (`127.0.0.1`, `localhost`, `[::1]`). Rejects fragments,
+/// userinfo credentials, and query strings.
 pub fn validate_http_endpoint(raw_url: &str) -> Result<Url, PublishError> {
     let parsed = Url::parse(raw_url.trim())
         .map_err(|e| PublishError::InvalidTarget(format!("invalid URL: {e}")))?;
@@ -113,6 +120,16 @@ pub fn validate_http_endpoint(raw_url: &str) -> Result<Url, PublishError> {
     if !parsed.fragment().unwrap_or("").is_empty() {
         return Err(PublishError::InvalidTarget(
             "publish target URL must not contain a fragment".to_string(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(PublishError::InvalidTarget(
+            "publish target URL must not contain userinfo credentials".to_string(),
+        ));
+    }
+    if parsed.query().is_some() {
+        return Err(PublishError::InvalidTarget(
+            "publish target URL must not contain a query string".to_string(),
         ));
     }
 
@@ -133,6 +150,57 @@ pub fn validate_http_endpoint(raw_url: &str) -> Result<Url, PublishError> {
         }
     }
     Ok(parsed)
+}
+
+/// Returns a normalized origin key (`scheme://host:port`) for origin-equality checks.
+pub fn url_origin_key(url: &Url) -> Option<String> {
+    let scheme = url.scheme().to_ascii_lowercase();
+    let host = url.host_str()?.to_ascii_lowercase();
+    let port = url.port_or_known_default()?;
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+fn read_verified_file(
+    root: &Path,
+    rel_path: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<Vec<u8>, PublishError> {
+    let full_path = resolve_no_symlink_components(root, rel_path)?;
+    let f = open_no_follow(&full_path)?;
+    if !f.metadata()?.is_file() {
+        return Err(PublishError::InvalidTarget(format!(
+            "refusing to read non-regular file '{rel_path}'"
+        )));
+    }
+    let mut content = Vec::new();
+    f.take(expected_size.saturating_add(1))
+        .read_to_end(&mut content)?;
+    if content.len() as u64 != expected_size {
+        return Err(PublishError::InvalidTarget(format!(
+            "file '{rel_path}' size changed after verification (expected {expected_size}, got {})",
+            content.len()
+        )));
+    }
+    let actual_sha = sha256_hex(&content);
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+        return Err(PublishError::InvalidTarget(format!(
+            "file '{rel_path}' sha256 changed after verification"
+        )));
+    }
+    Ok(content)
+}
+
+fn read_response_bounded(resp: Response, max_bytes: u64) -> Result<String, PublishError> {
+    let mut buf = Vec::new();
+    resp.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(PublishError::HttpClient(format!(
+            "response body exceeded maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn is_loopback_host(url: &Url) -> bool {
@@ -168,15 +236,12 @@ pub fn pack_deterministic_tar_gz(
     for file_meta in &files {
         let safe_rel = validate_and_normalize_posix_path(&file_meta.path)
             .map_err(PublishError::Verification)?;
-        let full_path = stripped.join(&safe_rel);
-        let mut f = open_no_follow(&full_path)?;
-        if !f.metadata()?.is_file() {
-            return Err(PublishError::InvalidTarget(format!(
-                "refusing to pack non-regular file '{safe_rel}'"
-            )));
-        }
-        let mut content = Vec::new();
-        f.read_to_end(&mut content)?;
+        let content = read_verified_file(
+            &stripped,
+            &safe_rel,
+            file_meta.size_bytes,
+            &file_meta.sha256,
+        )?;
 
         let mut header = TarHeader::new_gnu();
         header.set_size(content.len() as u64);
@@ -304,12 +369,17 @@ impl HttpPublishTarget {
     ) -> Result<Self, PublishError> {
         let parsed = validate_http_endpoint(base_url)?;
         let token = token.filter(|t| !t.trim().is_empty());
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .timeout(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS))
-            .build()
-            .map_err(|e| {
-                PublishError::HttpClient(redact_publish_text(&e.to_string(), token.as_deref()))
-            })?;
+            // M1: disable redirects so a 3xx response cannot redirect to plain HTTP or another host.
+            .redirect(RedirectPolicy::none());
+        // L7: bypass system proxies for loopback HTTP endpoints.
+        if is_loopback_host(&parsed) {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().map_err(|e| {
+            PublishError::HttpClient(redact_publish_text(&e.to_string(), token.as_deref()))
+        })?;
         Ok(Self {
             base_url: parsed,
             token,
@@ -359,11 +429,20 @@ impl HttpPublishTarget {
         })?;
 
         let status = resp.status();
-        let body_text = resp.text().unwrap_or_default();
+        let body_text = read_response_bounded(resp, MAX_HTTP_RESPONSE_BYTES)?;
+        if status.is_redirection() {
+            return Err(PublishError::HttpFailed {
+                status: status.as_u16(),
+                message: "HTTP redirects are not allowed for publish targets".to_string(),
+            });
+        }
         if !status.is_success() {
             return Err(PublishError::HttpFailed {
                 status: status.as_u16(),
-                message: redact_publish_text(&body_text, self.token.as_deref()),
+                message: sanitize_terminal_text(&redact_publish_text(
+                    &body_text,
+                    self.token.as_deref(),
+                )),
             });
         }
 
@@ -391,14 +470,23 @@ impl HttpPublishTarget {
         let location = parsed
             .get("url")
             .and_then(Value::as_str)
-            .map(|s| redact_publish_text(s, self.token.as_deref()))
-            .unwrap_or_else(|| redact_publish_text(endpoint, self.token.as_deref()));
+            .map(|s| sanitize_terminal_text(&redact_publish_text(s, self.token.as_deref())))
+            .unwrap_or_else(|| {
+                sanitize_terminal_text(&redact_publish_text(endpoint, self.token.as_deref()))
+            });
 
-        let digest_from_server = parsed
-            .get("bundleDigest")
-            .and_then(Value::as_str)
-            .map(|s| s.strip_prefix("sha256:").unwrap_or(s).to_string())
-            .unwrap_or_else(|| report.bundle_sha256.clone());
+        // L1: verify any server-returned digest against the locally verified digest; never overwrite it.
+        if let Some(server_digest) = parsed.get("bundleDigest").and_then(Value::as_str) {
+            let trimmed = server_digest
+                .strip_prefix("sha256:")
+                .unwrap_or(server_digest);
+            if !trimmed.eq_ignore_ascii_case(&report.bundle_sha256) {
+                return Err(PublishError::HttpClient(
+                    "server returned bundleDigest that does not match locally verified digest"
+                        .to_string(),
+                ));
+            }
+        }
 
         let reference = if let Some(ref_val) = parsed.get("reference") {
             serde_json::from_value::<ArtifactReference>(ref_val.clone())
@@ -410,7 +498,7 @@ impl HttpPublishTarget {
 
         Ok(PublishReceipt {
             artifact_id: report.manifest.id.to_string(),
-            bundle_digest: digest_from_server,
+            bundle_digest: report.bundle_sha256.clone(),
             location,
             reference,
             target_format: Some(HttpTargetFormat::Bundle),
@@ -437,15 +525,12 @@ impl HttpPublishTarget {
         for file_meta in &files {
             let safe_rel = validate_and_normalize_posix_path(&file_meta.path)
                 .map_err(PublishError::Verification)?;
-            let full_path = canonical_dir.join(&safe_rel);
-            let mut f = open_no_follow(&full_path)?;
-            if !f.metadata()?.is_file() {
-                return Err(PublishError::InvalidTarget(format!(
-                    "refusing to upload non-regular file '{safe_rel}'"
-                )));
-            }
-            let mut bytes = Vec::new();
-            f.read_to_end(&mut bytes)?;
+            let bytes = read_verified_file(
+                canonical_dir,
+                &safe_rel,
+                file_meta.size_bytes,
+                &file_meta.sha256,
+            )?;
 
             let url = format!(
                 "{base}/{encoded_slug}/{}",
@@ -466,14 +551,20 @@ impl HttpPublishTarget {
             })?;
 
             let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().unwrap_or_default();
+            if status.is_redirection() {
                 return Err(PublishError::HttpFailed {
                     status: status.as_u16(),
-                    message: redact_publish_text(
+                    message: format!("HTTP redirect rejected while uploading '{safe_rel}'"),
+                });
+            }
+            if !status.is_success() {
+                let body = read_response_bounded(resp, MAX_HTTP_RESPONSE_BYTES).unwrap_or_default();
+                return Err(PublishError::HttpFailed {
+                    status: status.as_u16(),
+                    message: sanitize_terminal_text(&redact_publish_text(
                         &format!("failed uploading '{safe_rel}': {body}"),
                         self.token.as_deref(),
-                    ),
+                    )),
                 });
             }
         }
@@ -534,6 +625,7 @@ impl ArtifactPublishTarget for HttpPublishTarget {
 #[derive(Debug, Clone)]
 pub struct CommandPublishTarget {
     executable: PathBuf,
+    timeout: Duration,
 }
 
 impl CommandPublishTarget {
@@ -545,8 +637,26 @@ impl CommandPublishTarget {
                 "publish command executable path must not be empty".to_string(),
             ));
         }
-        Ok(Self { executable: path })
+        Ok(Self {
+            executable: path,
+            timeout: Duration::from_secs(DEFAULT_HOOK_TIMEOUT_SECS),
+        })
     }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+fn read_pipe_bounded<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(r) = pipe {
+            let _ = r.take(MAX_HOOK_OUTPUT_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    })
 }
 
 impl ArtifactPublishTarget for CommandPublishTarget {
@@ -564,14 +674,22 @@ impl ArtifactPublishTarget for CommandPublishTarget {
             None => None,
         };
         let (canonical_dir, report) = verify_for_publish(bundle_dir)?;
+        let parent_token = std::env::var("AGENT_ARTIFACTS_PUBLISH_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty());
 
         let mut cmd = Command::new(&self.executable);
-        cmd.env("AGENT_ARTIFACTS_BUNDLE_DIR", &canonical_dir);
-        cmd.env(
-            "AGENT_ARTIFACTS_BUNDLE_DIGEST",
-            format!("sha256:{}", report.bundle_sha256),
-        );
-        cmd.env("AGENT_ARTIFACTS_ARTIFACT_ID", report.manifest.id.as_str());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // L3: never leak the HTTP publish token into arbitrary hook processes.
+            .env_remove("AGENT_ARTIFACTS_PUBLISH_TOKEN")
+            .env("AGENT_ARTIFACTS_BUNDLE_DIR", &canonical_dir)
+            .env(
+                "AGENT_ARTIFACTS_BUNDLE_DIGEST",
+                format!("sha256:{}", report.bundle_sha256),
+            )
+            .env("AGENT_ARTIFACTS_ARTIFACT_ID", report.manifest.id.as_str());
         match slug.as_deref() {
             Some(s) => {
                 cmd.env("AGENT_ARTIFACTS_SLUG", s);
@@ -581,18 +699,56 @@ impl ArtifactPublishTarget for CommandPublishTarget {
             }
         }
 
-        let output = cmd.output().map_err(|e| {
-            PublishError::CommandFailed(redact_capability_fragment(&format!(
-                "failed to execute publish hook: {e}"
+        let mut child = cmd.spawn().map_err(|e| {
+            PublishError::CommandFailed(sanitize_terminal_text(&redact_publish_text(
+                &format!("failed to execute publish hook: {e}"),
+                parent_token.as_deref(),
             )))
         })?;
 
-        let stdout = redact_capability_fragment(&String::from_utf8_lossy(&output.stdout));
-        let stderr = redact_capability_fragment(&String::from_utf8_lossy(&output.stderr));
+        let stdout_handle = read_pipe_bounded(child.stdout.take());
+        let stderr_handle = read_pipe_bounded(child.stderr.take());
 
-        if !output.status.success() {
-            let code = output
-                .status
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        return Err(PublishError::CommandFailed(format!(
+                            "publish hook timed out after {:?}",
+                            self.timeout
+                        )));
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PublishError::CommandFailed(format!(
+                        "failed waiting on publish hook: {e}"
+                    )));
+                }
+            }
+        };
+
+        let stdout_bytes = stdout_handle.join().unwrap_or_default();
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+        let stdout = sanitize_terminal_text(&redact_publish_text(
+            &String::from_utf8_lossy(&stdout_bytes),
+            parent_token.as_deref(),
+        ));
+        let stderr = sanitize_terminal_text(&redact_publish_text(
+            &String::from_utf8_lossy(&stderr_bytes),
+            parent_token.as_deref(),
+        ));
+
+        if !status.success() {
+            let code = status
                 .code()
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "signal".to_string());
@@ -810,7 +966,7 @@ mod tests {
 
         let (base_url, recorded, handle) = spawn_mock_server(
             "200 OK",
-            r#"{"url":"https://viewer.example/r/1#k=secret-frag","bundleDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#,
+            r#"{"url":"https://viewer.example/r/1#k=secret-frag"}"#,
             1,
         );
 
@@ -1008,5 +1164,73 @@ mod tests {
             .expect_err("must reject invalid bundle");
         assert!(matches!(err, PublishError::Verification(_)));
         assert!(!marker.exists(), "hook must not run on unverified bundle");
+    }
+
+    #[test]
+    fn http_publish_rejects_userinfo_query_redirects_and_mismatched_digest() {
+        assert!(matches!(
+            HttpPublishTarget::new(
+                "https://user:pass@example.com",
+                None,
+                HttpTargetFormat::Bundle
+            ),
+            Err(PublishError::InvalidTarget(_))
+        ));
+        assert!(matches!(
+            HttpPublishTarget::new(
+                "https://example.com?foo=bar",
+                None,
+                HttpTargetFormat::Bundle
+            ),
+            Err(PublishError::InvalidTarget(_))
+        ));
+
+        let tmp = tempdir().expect("tmp");
+        let bundle = make_sample_bundle(tmp.path());
+
+        let (redir_url, _rec, handle) =
+            spawn_mock_server("302 Found", r#"{"url":"http://evil.example/steal"}"#, 1);
+        let redir_err = HttpPublishTarget::new(&redir_url, None, HttpTargetFormat::Bundle)
+            .expect("target")
+            .publish(&bundle, &PublishRequest::default())
+            .expect_err("must reject redirect");
+        handle.join().expect("server thread");
+        assert!(matches!(
+            redir_err,
+            PublishError::HttpFailed { status: 302, .. }
+        ));
+
+        let (mismatch_url, _rec2, handle2) = spawn_mock_server(
+            "200 OK",
+            r#"{"url":"https://viewer.example/r/1","bundleDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#,
+            1,
+        );
+        let mismatch_err = HttpPublishTarget::new(&mismatch_url, None, HttpTargetFormat::Bundle)
+            .expect("target")
+            .publish(&bundle, &PublishRequest::default())
+            .expect_err("must reject mismatched server digest");
+        handle2.join().expect("server thread");
+        assert!(matches!(mismatch_err, PublishError::HttpClient(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_publish_hook_enforces_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().expect("tmp");
+        let bundle = make_sample_bundle(tmp.path());
+        let hook_path = tmp.path().join("slow_hook.sh");
+        fs::write(&hook_path, "#!/bin/sh\nsleep 5\n").expect("write slow hook");
+        let mut perms = fs::metadata(&hook_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&hook_path, perms).expect("chmod");
+
+        let err = CommandPublishTarget::new(&hook_path)
+            .expect("cmd target")
+            .with_timeout(Duration::from_millis(200))
+            .publish(&bundle, &PublishRequest::default())
+            .expect_err("must time out");
+        assert!(err.to_string().contains("timed out"));
     }
 }

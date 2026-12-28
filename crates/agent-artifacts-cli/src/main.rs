@@ -221,6 +221,48 @@ async fn main() -> ExitCode {
     }
 }
 
+fn create_private_tempdir(label: &str) -> Result<tempfile::TempDir, String> {
+    let dir = tempfile::Builder::new()
+        .prefix("agent-artifacts-")
+        .tempdir()
+        .map_err(|e| format!("failed to create temporary {label} dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(dir.path(), perms)
+            .map_err(|e| format!("failed to restrict temporary {label} dir permissions: {e}"))?;
+    }
+    Ok(dir)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
+fn short_digest(digest: &str) -> String {
+    digest.chars().take(12).collect()
+}
+
 fn resolve_theme_dir(cli_theme_dir: Option<PathBuf>) -> Option<PathBuf> {
     if cli_theme_dir.is_some() {
         return cli_theme_dir;
@@ -293,8 +335,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     "refusing to bind non-loopback address {bind}: preview requires loopback"
                 ));
             }
-            let temp_root = tempfile::tempdir()
-                .map_err(|e| format!("failed to create temporary preview dir: {e}"))?;
+            let temp_root = create_private_tempdir("preview")?;
             let store_dir = temp_root.path().join("store");
             let store = Arc::new(LocalFsBlobStore::open(&store_dir).map_err(|e| e.to_string())?);
 
@@ -344,9 +385,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
+            .with_graceful_shutdown(shutdown_signal())
             .await
             .map_err(|e| format!("server error: {e}"))?;
             drop(temp_root);
@@ -379,8 +418,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             });
 
             let temp_build = if build_if_needed && !dir.join(MANIFEST_FILENAME).exists() {
-                let tmp = tempfile::tempdir()
-                    .map_err(|e| format!("failed to create temporary build dir: {e}"))?;
+                let tmp = create_private_tempdir("build")?;
                 let staged = tmp.path().join("bundle");
                 let mut opts = BundleBuildOptions::new(&dir, &staged);
                 opts.include_default_theme = !no_theme;
@@ -401,35 +439,44 @@ async fn run(cli: Cli) -> Result<(), String> {
             let format: HttpTargetFormat = target_format.into();
             let req = PublishRequest { slug };
 
-            let publisher: Box<dyn ArtifactPublishTarget> = if let Some(cmd) = resolved_cmd {
-                Box::new(CommandPublishTarget::new(cmd).map_err(|e| e.to_string())?)
-            } else if let Some(sd) = store_dir {
-                Box::new(LocalStorePublishTarget::new(sd))
-            } else if let Some(url) = resolved_target {
-                if url.starts_with("file://") {
-                    Box::new(
-                        LocalStorePublishTarget::from_file_uri(&url).map_err(|e| e.to_string())?,
-                    )
-                } else {
-                    Box::new(
-                        HttpPublishTarget::new(&url, env_token.clone(), format).map_err(|e| {
-                            redact_publish_text(&e.to_string(), env_token.as_deref())
-                        })?,
-                    )
-                }
-            } else {
+            if resolved_cmd.is_none() && store_dir.is_none() && resolved_target.is_none() {
                 return Err(
                     "no publish target configured: pass --target, --store-dir, or --publish-cmd (or set AGENT_ARTIFACTS_PUBLISH_URL / AGENT_ARTIFACTS_PUBLISH_CMD)"
                         .to_string(),
                 );
-            };
+            }
 
-            let token_for_err = env_token.clone();
-            let receipt =
-                tokio::task::spawn_blocking(move || publisher.publish(&publish_dir, &req))
-                    .await
-                    .map_err(|e| format!("publish task failed: {e}"))?
-                    .map_err(|e| redact_publish_text(&e.to_string(), token_for_err.as_deref()))?;
+            // Construct AND drop HttpPublishTarget (reqwest::blocking::Client) strictly inside
+            // spawn_blocking so debug builds never panic inside #[tokio::main].
+            let token_for_task = env_token.clone();
+            let receipt = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let publisher: Box<dyn ArtifactPublishTarget> = if let Some(cmd) = resolved_cmd {
+                    Box::new(CommandPublishTarget::new(cmd).map_err(|e| e.to_string())?)
+                } else if let Some(sd) = store_dir {
+                    Box::new(LocalStorePublishTarget::new(sd))
+                } else if let Some(url) = resolved_target {
+                    if url.starts_with("file://") {
+                        Box::new(
+                            LocalStorePublishTarget::from_file_uri(&url)
+                                .map_err(|e| e.to_string())?,
+                        )
+                    } else {
+                        Box::new(
+                            HttpPublishTarget::new(&url, token_for_task.clone(), format).map_err(
+                                |e| redact_publish_text(&e.to_string(), token_for_task.as_deref()),
+                            )?,
+                        )
+                    }
+                } else {
+                    unreachable!("checked above")
+                };
+
+                publisher
+                    .publish(&publish_dir, &req)
+                    .map_err(|e| redact_publish_text(&e.to_string(), token_for_task.as_deref()))
+            })
+            .await
+            .map_err(|e| format!("publish task failed: {e}"))??;
 
             drop(temp_build);
 
@@ -442,7 +489,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 println!(
                     "published {} (sha256:{}) -> {}",
                     format_cli_text(&receipt.artifact_id),
-                    &receipt.bundle_digest[..12.min(receipt.bundle_digest.len())],
+                    short_digest(&receipt.bundle_digest),
                     format_cli_text(&redact_publish_text(
                         &receipt.location,
                         env_token.as_deref()
@@ -946,5 +993,52 @@ mod tests {
         ])
         .expect("parse publish");
         assert!(matches!(publish_cli.command, Commands::Publish { .. }));
+    }
+
+    #[tokio::test]
+    async fn cli_publish_http_loopback_does_not_panic_in_tokio_runtime() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).expect("mkdir src");
+        std::fs::write(
+            src.join("index.html"),
+            r#"<!doctype html><html><head><link rel="stylesheet" href="./assets/artifact-theme.css"></head><body>ok</body></html>"#,
+        )
+        .expect("write html");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let app = Router::new().route(
+            "/v1/publish",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"url":"https://viewer.example/r/cli-test"}"#,
+                )
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cli = Cli::try_parse_from([
+            "agent-artifacts",
+            "publish",
+            src.to_str().expect("utf8 src"),
+            "--target",
+            &format!("http://{addr}"),
+            "--build-if-needed",
+            "--json",
+        ])
+        .expect("parse publish");
+
+        run(cli)
+            .await
+            .expect("cli publish inside tokio runtime must succeed");
+        server.abort();
     }
 }
