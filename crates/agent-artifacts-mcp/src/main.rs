@@ -9,8 +9,10 @@ use agent_artifacts_core::viewer::{
     redact_capability_fragment, redact_json_value, sanitize_terminal_text,
 };
 use agent_artifacts_core::{
-    ArtifactBundleVerifier, ArtifactCatalogueRegistry, ArtifactId, ArtifactPolicyHook,
-    CatalogueKind, LocalOnlyPolicyHook,
+    redact_publish_text, ArtifactBundleVerifier, ArtifactCatalogueRegistry, ArtifactId,
+    ArtifactPolicyHook, ArtifactPublishTarget, BundleBuildOptions, BundleBuilder, CatalogueKind,
+    CommandPublishTarget, HttpPublishTarget, HttpTargetFormat, LocalOnlyPolicyHook,
+    LocalStorePublishTarget, PublishRequest,
 };
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -83,6 +85,81 @@ fn tool_definitions() -> Value {
                 }
             },
             {
+                "name": "artifacts_build",
+                "description": "Build and verify a self-contained static artifact bundle from a source directory.",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["srcDir", "outDir"],
+                    "properties": {
+                        "srcDir": {
+                            "type": "string",
+                            "description": "Source directory containing static HTML/CSS/JS assets."
+                        },
+                        "outDir": {
+                            "type": "string",
+                            "description": "Output directory for the verified bundle."
+                        },
+                        "id": {
+                            "type": "string",
+                            "description": "Optional artifact identifier."
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "Optional human-readable artifact title."
+                        },
+                        "summary": {
+                            "type": "string",
+                            "description": "Optional summary/description for the manifest."
+                        },
+                        "entry": {
+                            "type": "string",
+                            "description": "Optional entry HTML path (default: index.html)."
+                        },
+                        "includeDefaultTheme": {
+                            "type": "boolean",
+                            "description": "Inject bundled generic theme CSS assets under assets/ (default: true)."
+                        },
+                        "themeDir": {
+                            "type": "string",
+                            "description": "Optional read-only theme directory copied into assets/ (fallback: AGENT_ARTIFACTS_THEME_DIR)."
+                        }
+                    }
+                }
+            },
+            {
+                "name": "artifacts_publish",
+                "description": "Verify and publish a static artifact bundle to a local store, HTTPS/loopback-HTTP endpoint, or server-configured publish command hook. Credentials and command hooks are read strictly from server environment variables.",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["bundleDir"],
+                    "properties": {
+                        "bundleDir": {
+                            "type": "string",
+                            "description": "Path to the verified bundle directory containing artifact-manifest.json."
+                        },
+                        "target": {
+                            "type": "string",
+                            "description": "Target URL (https://, loopback http://, or file://) (fallback: AGENT_ARTIFACTS_PUBLISH_URL)."
+                        },
+                        "targetFormat": {
+                            "type": "string",
+                            "enum": ["bundle", "files"],
+                            "description": "HTTP upload format: bundle (tar.gz, default) or files (per-file PUT)."
+                        },
+                        "slug": {
+                            "type": "string",
+                            "description": "Optional relative slug/path on the target."
+                        },
+                        "storeDir": {
+                            "type": "string",
+                            "description": "Optional LocalFsBlobStore directory for local publishing."
+                        }
+                    }
+                }
+            },
+            {
                 "name": "artifacts_verify_bundle",
                 "description": "Verify a prebuilt static artifact bundle directory on disk and return its integrity report and CSP hashes.",
                 "inputSchema": {
@@ -116,6 +193,38 @@ fn tool_definitions() -> Value {
     })
 }
 
+fn optional_string_arg(arguments: &Value, key: &str) -> Result<Option<String>, String> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("argument '{key}' must be a string")),
+    }
+}
+
+fn redact_token_in_json(value: &mut Value, token: &str) {
+    if token.is_empty() {
+        return;
+    }
+    match value {
+        Value::String(s) => {
+            if s.contains(token) {
+                *s = s.replace(token, "[REDACTED]");
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_token_in_json(item, token);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_token_in_json(v, token);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn call_tool(
     name: &str,
     arguments: &Value,
@@ -137,6 +246,132 @@ fn call_tool(
             };
             let entries = registry.list(kind);
             json!({ "entries": entries })
+        }
+        "artifacts_build" => {
+            let src_dir = arguments
+                .get("srcDir")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required argument 'srcDir'".to_string())?;
+            let out_dir = arguments
+                .get("outDir")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required argument 'outDir'".to_string())?;
+
+            let mut opts = BundleBuildOptions::new(PathBuf::from(src_dir), PathBuf::from(out_dir));
+            opts.id = optional_string_arg(arguments, "id")?;
+            opts.title = optional_string_arg(arguments, "title")?;
+            opts.summary = optional_string_arg(arguments, "summary")?;
+            opts.entry = optional_string_arg(arguments, "entry")?;
+            if let Some(val) = arguments.get("includeDefaultTheme") {
+                opts.include_default_theme = val
+                    .as_bool()
+                    .ok_or_else(|| "'includeDefaultTheme' must be a boolean".to_string())?;
+            }
+            opts.theme_dir = optional_string_arg(arguments, "themeDir")?
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("AGENT_ARTIFACTS_THEME_DIR")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                });
+
+            let result = BundleBuilder::new()
+                .build(&opts)
+                .map_err(|e| e.to_string())?;
+            json!({
+                "outDir": result.out_dir,
+                "artifactId": result.manifest.id.as_str(),
+                "title": result.manifest.title,
+                "entry": result.manifest.entry,
+                "bundleSha256": result.report.bundle_sha256,
+                "totalBytes": result.report.total_bytes,
+                "fileCount": result.report.files.len(),
+                "injectedAssets": result.injected_assets,
+                "manifest": result.manifest,
+            })
+        }
+        "artifacts_publish" => {
+            if arguments.get("publishCmd").is_some() || arguments.get("publish_cmd").is_some() {
+                return Err(
+                    "client-supplied publish command is forbidden; configure AGENT_ARTIFACTS_PUBLISH_CMD on the server"
+                        .to_string(),
+                );
+            }
+            if arguments.get("token").is_some() {
+                return Err(
+                    "client-supplied publish token is forbidden; configure AGENT_ARTIFACTS_PUBLISH_TOKEN on the server"
+                        .to_string(),
+                );
+            }
+
+            let bundle_dir = arguments
+                .get("bundleDir")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required argument 'bundleDir'".to_string())?;
+            let slug = optional_string_arg(arguments, "slug")?;
+            let store_dir = optional_string_arg(arguments, "storeDir")?.map(PathBuf::from);
+            let target_url = optional_string_arg(arguments, "target")?.or_else(|| {
+                std::env::var("AGENT_ARTIFACTS_PUBLISH_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            let format = match optional_string_arg(arguments, "targetFormat")?.as_deref() {
+                None | Some("bundle") => HttpTargetFormat::Bundle,
+                Some("files") => HttpTargetFormat::Files,
+                Some(other) => {
+                    return Err(format!(
+                        "invalid targetFormat '{other}' (expected 'bundle' or 'files')"
+                    ))
+                }
+            };
+            let env_token = std::env::var("AGENT_ARTIFACTS_PUBLISH_TOKEN")
+                .ok()
+                .filter(|t| !t.trim().is_empty());
+
+            let server_cmd = std::env::var_os("AGENT_ARTIFACTS_PUBLISH_CMD")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+
+            let publisher: Box<dyn ArtifactPublishTarget> = if let Some(cmd_path) = server_cmd {
+                if !cmd_path.is_absolute() {
+                    return Err(
+                        "AGENT_ARTIFACTS_PUBLISH_CMD must be an absolute executable path"
+                            .to_string(),
+                    );
+                }
+                Box::new(CommandPublishTarget::new(cmd_path).map_err(|e| e.to_string())?)
+            } else if let Some(sd) = store_dir {
+                Box::new(LocalStorePublishTarget::new(sd))
+            } else if let Some(url) = target_url {
+                if url.starts_with("file://") {
+                    Box::new(
+                        LocalStorePublishTarget::from_file_uri(&url).map_err(|e| {
+                            redact_publish_text(&e.to_string(), env_token.as_deref())
+                        })?,
+                    )
+                } else {
+                    Box::new(
+                        HttpPublishTarget::new(&url, env_token.clone(), format).map_err(|e| {
+                            redact_publish_text(&e.to_string(), env_token.as_deref())
+                        })?,
+                    )
+                }
+            } else {
+                return Err(
+                    "no publish target configured: pass 'target' or 'storeDir' (or set AGENT_ARTIFACTS_PUBLISH_URL / AGENT_ARTIFACTS_PUBLISH_CMD)"
+                        .to_string(),
+                );
+            };
+
+            let receipt = publisher
+                .publish(&PathBuf::from(bundle_dir), &PublishRequest { slug })
+                .map_err(|e| redact_publish_text(&e.to_string(), env_token.as_deref()))?;
+            let mut value = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
+            redact_json_value(&mut value);
+            if let Some(tok) = env_token.as_deref() {
+                redact_token_in_json(&mut value, tok);
+            }
+            value
         }
         "artifacts_verify_bundle" => {
             let bundle_dir = arguments
@@ -572,5 +807,95 @@ mod tests {
             .expect("next line")
             .expect("some");
         assert_eq!(next, "short\n");
+    }
+
+    #[test]
+    fn mcp_build_and_local_publish_roundtrip() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("src");
+        let out = tmp.path().join("dist");
+        let store = tmp.path().join("store");
+        std::fs::create_dir_all(&src).expect("mkdir src");
+        std::fs::write(
+            src.join("index.html"),
+            r#"<!doctype html><html><head><link rel="stylesheet" href="./assets/artifact-theme.css"></head><body>ok</body></html>"#,
+        )
+        .expect("write html");
+
+        let registry = ArtifactCatalogueRegistry::new();
+        let policy = LocalOnlyPolicyHook::new();
+
+        let build_res = call_tool(
+            "artifacts_build",
+            &json!({
+                "srcDir": src.to_string_lossy(),
+                "outDir": out.to_string_lossy(),
+                "id": "mcp-demo",
+                "title": "MCP Demo"
+            }),
+            &registry,
+            &policy,
+        )
+        .expect("artifacts_build");
+        assert_eq!(build_res["structuredContent"]["artifactId"], "mcp-demo");
+        assert!(out.join("assets/artifact-theme.css").is_file());
+
+        let pub_res = call_tool(
+            "artifacts_publish",
+            &json!({
+                "bundleDir": out.to_string_lossy(),
+                "storeDir": store.to_string_lossy()
+            }),
+            &registry,
+            &policy,
+        )
+        .expect("artifacts_publish");
+        assert_eq!(pub_res["structuredContent"]["artifactId"], "mcp-demo");
+        assert!(pub_res["structuredContent"]["location"]
+            .as_str()
+            .expect("location")
+            .starts_with("file://"));
+    }
+
+    #[test]
+    fn mcp_publish_rejects_client_supplied_command_and_token() {
+        let registry = ArtifactCatalogueRegistry::new();
+        let policy = LocalOnlyPolicyHook::new();
+
+        let err_cmd = call_tool(
+            "artifacts_publish",
+            &json!({
+                "bundleDir": "./dist",
+                "publishCmd": "/bin/sh"
+            }),
+            &registry,
+            &policy,
+        )
+        .expect_err("must reject client publishCmd");
+        assert!(err_cmd.contains("AGENT_ARTIFACTS_PUBLISH_CMD"));
+
+        let err_cmd_snake = call_tool(
+            "artifacts_publish",
+            &json!({
+                "bundleDir": "./dist",
+                "publish_cmd": "/bin/sh"
+            }),
+            &registry,
+            &policy,
+        )
+        .expect_err("must reject client publish_cmd");
+        assert!(err_cmd_snake.contains("AGENT_ARTIFACTS_PUBLISH_CMD"));
+
+        let err_tok = call_tool(
+            "artifacts_publish",
+            &json!({
+                "bundleDir": "./dist",
+                "token": "secret"
+            }),
+            &registry,
+            &policy,
+        )
+        .expect_err("must reject client token");
+        assert!(err_tok.contains("AGENT_ARTIFACTS_PUBLISH_TOKEN"));
     }
 }
