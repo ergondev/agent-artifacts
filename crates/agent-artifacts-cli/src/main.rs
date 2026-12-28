@@ -4,17 +4,19 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use agent_artifacts_core::{
-    build_sandbox_iframe_html, build_strict_csp, ArtifactBlobStore, ArtifactBundleVerifier,
-    ArtifactCatalogueRegistry, ArtifactId, ArtifactPolicyHook, BlobKey, CatalogueKind,
-    LocalFsBlobStore, LocalOnlyPolicyHook, PolicyAction, PolicyCheckRequest,
+    build_sandbox_iframe_shell, build_strict_csp, encode_url_path_segments, redact_json_value,
+    sanitize_terminal_text, ArtifactBlobStore, ArtifactBundleVerifier, ArtifactCatalogueRegistry,
+    ArtifactId, ArtifactPolicyHook, BlobKey, CatalogueKind, LocalFsBlobStore, LocalOnlyPolicyHook,
+    PolicyAction, PolicyCheckRequest, ViewerShellConfig,
 };
 
 #[derive(Debug, Parser)]
@@ -46,7 +48,7 @@ enum Commands {
     Serve {
         /// Path to the LocalFsBlobStore directory.
         store_dir: PathBuf,
-        /// Loopback address and port to bind.
+        /// Loopback address and port to bind (non-loopback addresses are rejected).
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: SocketAddr,
     },
@@ -91,6 +93,8 @@ impl From<KindArg> for CatalogueKind {
 struct ServerState {
     store: Arc<LocalFsBlobStore>,
     policy: Arc<dyn ArtifactPolicyHook>,
+    bound_port: u16,
+    shell_config: ViewerShellConfig,
 }
 
 #[tokio::main]
@@ -99,7 +103,7 @@ async fn main() -> ExitCode {
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            eprintln!("error: {}", sanitize_terminal_text(&msg));
             ExitCode::FAILURE
         }
     }
@@ -112,7 +116,9 @@ async fn run(cli: Cli) -> Result<(), String> {
             let report = verifier
                 .verify_dir(&bundle_dir)
                 .map_err(|e| e.to_string())?;
-            let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+            let mut value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+            redact_json_value(&mut value);
+            let json = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
             println!("{json}");
             Ok(())
         }
@@ -130,7 +136,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                 }
                 let entries = registry.list(kind.map(Into::into));
                 if json {
-                    let out = serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?;
+                    let mut value = serde_json::to_value(&entries).map_err(|e| e.to_string())?;
+                    redact_json_value(&mut value);
+                    let out = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
                     println!("{out}");
                 } else if entries.is_empty() {
                     println!("No catalogue entries registered.");
@@ -139,7 +147,11 @@ async fn run(cli: Cli) -> Result<(), String> {
                         let import = entry.import_specifier.as_deref().unwrap_or("-");
                         println!(
                             "{} [{:?} v{}] {} (import: {})",
-                            entry.id, entry.kind, entry.version, entry.title, import
+                            sanitize_terminal_text(&entry.id),
+                            entry.kind,
+                            sanitize_terminal_text(&entry.version),
+                            sanitize_terminal_text(&entry.title),
+                            sanitize_terminal_text(import)
                         );
                     }
                 }
@@ -147,40 +159,117 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
         },
         Commands::Serve { store_dir, bind } => {
+            if !bind.ip().is_loopback() {
+                return Err(format!(
+                    "refusing to bind non-loopback address {bind}: LocalOnlyPolicyHook requires loopback"
+                ));
+            }
             let store = Arc::new(LocalFsBlobStore::open(&store_dir).map_err(|e| e.to_string())?);
             let policy: Arc<dyn ArtifactPolicyHook> = Arc::new(LocalOnlyPolicyHook::new());
-            let state = ServerState { store, policy };
-
-            let app = Router::new()
-                .route("/", get(index_handler))
-                .route("/view/{blob_key}", get(viewer_handler))
-                .route("/bundles/{blob_key}/{*asset_path}", get(asset_handler))
-                .with_state(state);
-
             let listener = tokio::net::TcpListener::bind(bind)
                 .await
                 .map_err(|e| format!("failed to bind {bind}: {e}"))?;
-            println!("agent-artifacts local viewer listening on http://{bind}");
-            axum::serve(listener, app)
-                .await
-                .map_err(|e| format!("server error: {e}"))?;
+            let actual_addr = listener
+                .local_addr()
+                .map_err(|e| format!("failed to read local address: {e}"))?;
+            let state = ServerState {
+                store,
+                policy,
+                bound_port: actual_addr.port(),
+                shell_config: ViewerShellConfig::default(),
+            };
+
+            let app = build_router(state);
+            println!("agent-artifacts local viewer listening on http://{actual_addr}");
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .map_err(|e| format!("server error: {e}"))?;
             Ok(())
         }
     }
 }
 
-async fn index_handler(State(state): State<ServerState>) -> Response {
-    let bundles = match state.store.list_bundles() {
-        Ok(b) => b,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+fn build_router(state: ServerState) -> Router {
+    Router::new()
+        .route("/", get(index_handler))
+        .route("/view/{blob_key}", get(viewer_handler))
+        .route("/bundles/{blob_key}/{*asset_path}", get(asset_handler))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            host_allowlist_middleware,
+        ))
+        .layer(middleware::from_fn(security_headers_middleware))
+        .with_state(state)
+}
+
+fn is_allowed_host_header(host: &str, bound_port: u16) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower == format!("127.0.0.1:{bound_port}")
+        || lower == format!("localhost:{bound_port}")
+        || lower == format!("[::1]:{bound_port}")
+}
+
+async fn host_allowlist_middleware(
+    State(state): State<ServerState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(host_val) = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return (StatusCode::BAD_REQUEST, "missing Host header").into_response();
     };
-    let mut response = axum::Json(bundles).into_response();
+    if !is_allowed_host_header(host_val, state.bound_port) {
+        return (StatusCode::FORBIDDEN, "disallowed Host header").into_response();
+    }
+    next.run(req).await
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut response = next.run(req).await;
     apply_base_security_headers(response.headers_mut());
     response
 }
 
+fn peer_context(peer: SocketAddr) -> BTreeMap<String, String> {
+    let mut ctx = BTreeMap::new();
+    ctx.insert("peer_ip".to_string(), peer.ip().to_string());
+    ctx
+}
+
+async fn index_handler(
+    State(state): State<ServerState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Response {
+    let Ok(list_id) = ArtifactId::new("store-index") else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "invalid index id").into_response();
+    };
+    let req = PolicyCheckRequest {
+        artifact_id: list_id,
+        action: PolicyAction::List,
+        requester_context: peer_context(peer),
+    };
+    match state.policy.authorize(&req) {
+        Ok(decision) if decision.is_allowed() => {}
+        Ok(decision) => return (StatusCode::FORBIDDEN, format!("{decision:?}")).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+
+    let bundles = match state.store.list_bundles() {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    axum::Json(bundles).into_response()
+}
+
 async fn viewer_handler(
     State(state): State<ServerState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     AxumPath(raw_key): AxumPath<String>,
 ) -> Response {
     let key = match BlobKey::parse(&raw_key) {
@@ -198,7 +287,7 @@ async fn viewer_handler(
     let req = PolicyCheckRequest {
         artifact_id: artifact_id.clone(),
         action: PolicyAction::Serve,
-        requester_context: BTreeMap::new(),
+        requester_context: peer_context(peer),
     };
     match state.policy.authorize(&req) {
         Ok(decision) if decision.is_allowed() => {}
@@ -209,20 +298,27 @@ async fn viewer_handler(
         Ok(p) => p,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let entry_url = format!("/bundles/{key}/{}", bundle.entry);
-    let html = build_sandbox_iframe_html(
+    let encoded_entry = encode_url_path_segments(&bundle.entry);
+    let entry_url = format!("/bundles/{key}/{encoded_entry}");
+    let shell = build_sandbox_iframe_shell(
         &bundle.artifact_id,
         &entry_url,
         &bundle.artifact_id,
         &sandbox,
+        &state.shell_config,
     );
-    let mut response = Html(html).into_response();
-    apply_base_security_headers(response.headers_mut());
+    let mut response = Html(shell.html).into_response();
+    if let Ok(val) = HeaderValue::from_str(&shell.csp) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, val);
+    }
     response
 }
 
 async fn asset_handler(
     State(state): State<ServerState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     AxumPath((raw_key, asset_path)): AxumPath<(String, String)>,
 ) -> Response {
     let key = match BlobKey::parse(&raw_key) {
@@ -238,15 +334,19 @@ async fn asset_handler(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
     let req = PolicyCheckRequest {
-        artifact_id,
+        artifact_id: artifact_id.clone(),
         action: PolicyAction::Read,
-        requester_context: BTreeMap::new(),
+        requester_context: peer_context(peer),
     };
     match state.policy.authorize(&req) {
         Ok(decision) if decision.is_allowed() => {}
         Ok(decision) => return (StatusCode::FORBIDDEN, format!("{decision:?}")).into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+    let sandbox = match state.policy.sandbox_profile(&artifact_id) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
 
     let Some(file_meta) = bundle.files.iter().find(|f| f.path == asset_path) else {
         return (StatusCode::NOT_FOUND, "asset not found").into_response();
@@ -261,11 +361,14 @@ async fn asset_handler(
     if let Ok(val) = HeaderValue::from_str(&file_meta.media_type) {
         headers.insert(header::CONTENT_TYPE, val);
     }
-    let csp = build_strict_csp(&file_meta.script_hashes, &file_meta.style_hashes);
+    let csp = if file_meta.script_hashes.is_empty() && file_meta.style_hashes.is_empty() {
+        sandbox.csp
+    } else {
+        build_strict_csp(&file_meta.script_hashes, &file_meta.style_hashes)
+    };
     if let Ok(val) = HeaderValue::from_str(&csp) {
         headers.insert(header::CONTENT_SECURITY_POLICY, val);
     }
-    apply_base_security_headers(headers);
     response
 }
 
@@ -290,4 +393,20 @@ fn apply_base_security_headers(headers: &mut axum::http::HeaderMap) {
         header::HeaderName::from_static("x-frame-options"),
         HeaderValue::from_static("SAMEORIGIN"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_allowlist_enforces_exact_loopback_and_port() {
+        assert!(is_allowed_host_header("127.0.0.1:8787", 8787));
+        assert!(is_allowed_host_header("localhost:8787", 8787));
+        assert!(is_allowed_host_header("LOCALHOST:8787", 8787));
+        assert!(is_allowed_host_header("[::1]:8787", 8787));
+        assert!(!is_allowed_host_header("127.0.0.1:9999", 8787));
+        assert!(!is_allowed_host_header("evil.example:8787", 8787));
+        assert!(!is_allowed_host_header("localhost.evil.example:8787", 8787));
+    }
 }

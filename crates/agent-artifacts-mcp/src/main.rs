@@ -1,5 +1,6 @@
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,6 +12,7 @@ use agent_artifacts_core::{
 };
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -38,22 +40,27 @@ struct JsonRpcError {
     message: String,
 }
 
-fn load_registry() -> ArtifactCatalogueRegistry {
+fn load_registry() -> Result<ArtifactCatalogueRegistry, String> {
     let mut registry = ArtifactCatalogueRegistry::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--catalogue" {
-            if let Some(path) = args.next() {
-                let _ = registry.load_from_json_file(&PathBuf::from(path));
-            }
+            let path = args
+                .next()
+                .ok_or_else(|| "missing path after --catalogue".to_string())?;
+            registry
+                .load_from_json_file(&PathBuf::from(path))
+                .map_err(|e| format!("failed to load --catalogue file: {e}"))?;
         }
     }
     if let Ok(env_path) = std::env::var("AGENT_ARTIFACTS_CATALOGUE") {
         if !env_path.is_empty() {
-            let _ = registry.load_from_json_file(&PathBuf::from(env_path));
+            registry
+                .load_from_json_file(&PathBuf::from(env_path))
+                .map_err(|e| format!("failed to load AGENT_ARTIFACTS_CATALOGUE file: {e}"))?;
         }
     }
-    registry
+    Ok(registry)
 }
 
 fn tool_definitions() -> Value {
@@ -113,15 +120,18 @@ fn call_tool(
     registry: &ArtifactCatalogueRegistry,
     policy: &dyn ArtifactPolicyHook,
 ) -> Result<Value, String> {
-    let mut payload = match name {
+    let payload = match name {
         "artifacts_catalogue_list" => {
-            let kind = match arguments.get("kind").and_then(Value::as_str) {
+            let kind = match arguments.get("kind") {
                 None => None,
-                Some("library") => Some(CatalogueKind::Library),
-                Some("sdk") => Some(CatalogueKind::Sdk),
-                Some("api") => Some(CatalogueKind::Api),
-                Some("tool") => Some(CatalogueKind::Tool),
-                Some(other) => return Err(format!("invalid catalogue kind: {other}")),
+                Some(Value::String(s)) => match s.as_str() {
+                    "library" => Some(CatalogueKind::Library),
+                    "sdk" => Some(CatalogueKind::Sdk),
+                    "api" => Some(CatalogueKind::Api),
+                    "tool" => Some(CatalogueKind::Tool),
+                    other => return Err(format!("invalid catalogue kind: {other}")),
+                },
+                Some(_) => return Err("catalogue 'kind' argument must be a string".to_string()),
             };
             let entries = registry.list(kind);
             json!({ "entries": entries })
@@ -156,9 +166,6 @@ fn call_tool(
         }
         other => return Err(format!("unknown tool: {other}")),
     };
-
-    // Guarantee capability secret fragments (#k=...) are never emitted.
-    redact_json_value(&mut payload);
 
     Ok(json!({
         "content": [
@@ -244,16 +251,105 @@ fn handle_request(
     Some(response)
 }
 
-fn main() {
-    let registry = load_registry();
+/// Serializes any JSON-RPC response after recursively redacting capability secret fragments
+/// across ALL `result`, `error`, key, and string fields.
+fn serialize_redacted_response(resp: &JsonRpcResponse) -> Option<String> {
+    let mut value = serde_json::to_value(resp).ok()?;
+    redact_json_value(&mut value);
+    serde_json::to_string(&value).ok()
+}
+
+/// Reads a single newline-delimited line up to `max_bytes`.
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if total == 0 {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            total = total.saturating_add(take);
+            if total > max_bytes {
+                reader.consume(take);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "input line exceeded maximum allowed size",
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let len = available.len();
+            total = total.saturating_add(len);
+            if total > max_bytes {
+                reader.consume(len);
+                // Drain until newline or EOF so the stream remains synchronized.
+                loop {
+                    let rest = reader.fill_buf()?;
+                    if rest.is_empty() {
+                        break;
+                    }
+                    if let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+                        reader.consume(pos + 1);
+                        break;
+                    }
+                    let rest_len = rest.len();
+                    reader.consume(rest_len);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "input line exceeded maximum allowed size",
+                ));
+            }
+            buf.extend_from_slice(available);
+            reader.consume(len);
+        }
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn main() -> ExitCode {
+    let registry = match load_registry() {
+        Ok(r) => r,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
     let policy = LocalOnlyPolicyHook::new();
     let stdin = io::stdin();
+    let mut reader = io::BufReader::new(stdin.lock());
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
 
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else {
-            break;
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(e) => {
+                let err_resp = JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: Value::Null,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32600,
+                        message: format!("invalid request: {e}"),
+                    }),
+                };
+                if let Some(encoded) = serialize_redacted_response(&err_resp) {
+                    let _ = writeln!(out, "{encoded}");
+                    let _ = out.flush();
+                }
+                continue;
+            }
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -271,7 +367,7 @@ fn main() {
                         message: format!("parse error: {e}"),
                     }),
                 };
-                if let Ok(encoded) = serde_json::to_string(&err_resp) {
+                if let Some(encoded) = serialize_redacted_response(&err_resp) {
                     let _ = writeln!(out, "{encoded}");
                     let _ = out.flush();
                 }
@@ -279,12 +375,13 @@ fn main() {
             }
         };
         if let Some(resp) = handle_request(req, &registry, &policy) {
-            if let Ok(encoded) = serde_json::to_string(&resp) {
+            if let Some(encoded) = serialize_redacted_response(&resp) {
                 let _ = writeln!(out, "{encoded}");
                 let _ = out.flush();
             }
         }
     }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -309,14 +406,21 @@ mod tests {
             .expect("register");
         let policy = LocalOnlyPolicyHook::new();
 
-        let res = call_tool(
-            "artifacts_catalogue_list",
-            &json!({ "kind": "sdk" }),
+        let resp = handle_request(
+            JsonRpcRequest {
+                jsonrpc: Some("2.0".to_string()),
+                id: Some(json!(1)),
+                method: "tools/call".to_string(),
+                params: json!({
+                    "name": "artifacts_catalogue_list",
+                    "arguments": { "kind": "sdk" }
+                }),
+            },
             &registry,
             &policy,
         )
-        .expect("call");
-        let serialized = serde_json::to_string(&res).expect("json");
+        .expect("response");
+        let serialized = serialize_redacted_response(&resp).expect("serialized");
         assert!(serialized.contains("demo-sdk"));
         assert!(!serialized.contains("leaked-token"));
         assert!(!serialized.contains("#k="));
@@ -333,5 +437,47 @@ mod tests {
             "allow-scripts"
         );
         assert_eq!(policy_res["structuredContent"]["allowSameOrigin"], false);
+    }
+
+    #[test]
+    fn mcp_redacts_error_responses_and_rejects_non_string_kind() {
+        let registry = ArtifactCatalogueRegistry::new();
+        let policy = LocalOnlyPolicyHook::new();
+
+        let resp = handle_request(
+            JsonRpcRequest {
+                jsonrpc: Some("2.0".to_string()),
+                id: Some(json!(2)),
+                method: "https://evil.example/m#%6b=secret-err".to_string(),
+                params: json!({}),
+            },
+            &registry,
+            &policy,
+        )
+        .expect("response");
+        let serialized = serialize_redacted_response(&resp).expect("serialized");
+        assert!(!serialized.contains("secret-err"));
+        assert!(!serialized.contains("%6b="));
+
+        let err = call_tool(
+            "artifacts_catalogue_list",
+            &json!({ "kind": 123 }),
+            &registry,
+            &policy,
+        )
+        .expect_err("non-string kind");
+        assert!(err.contains("must be a string"));
+    }
+
+    #[test]
+    fn bounded_line_reader_rejects_oversized_input() {
+        let data = b"0123456789abcdef\nshort\n";
+        let mut reader = io::BufReader::new(&data[..]);
+        let err = read_bounded_line(&mut reader, 8).expect_err("oversized");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let next = read_bounded_line(&mut reader, 16)
+            .expect("next line")
+            .expect("some");
+        assert_eq!(next, "short\n");
     }
 }
