@@ -379,6 +379,13 @@ async fn asset_handler(
                         Ok(b) => b,
                         Err(e) => return (StatusCode::NOT_FOUND, e.to_string()).into_response(),
                     };
+                    if data.len() as u64 != len {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "range read length mismatch",
+                        )
+                            .into_response();
+                    }
                     (
                         StatusCode::PARTIAL_CONTENT,
                         Some(format!("bytes {start}-{end}/{total_size}")),
@@ -554,6 +561,12 @@ mod tests {
 
         let ctrl = format_cli_text("bad https://a.example/x#k\x07=SECRET");
         assert_eq!(ctrl, "bad https://a.example/x");
+
+        let tab = format_cli_text("bad https://a.example/x#k\t=SECRET");
+        assert_eq!(tab, "bad https://a.example/x");
+
+        let nl = format_cli_text("bad https://a.example/x#\nk=SECRET");
+        assert_eq!(nl, "bad https://a.example/x");
     }
 
     #[test]

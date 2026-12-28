@@ -260,8 +260,8 @@ activePort.postMessage({{type:"error",request_id:reqId,code:"invalid_content_ran
 return;
 }}
 return res.arrayBuffer().then(function(buf){{
-if(buf.byteLength>MAX_RANGE||buf.byteLength>expectedLen){{
-activePort.postMessage({{type:"error",request_id:reqId,code:"too_large",message:"response exceeded requested range bytes"}});
+if(buf.byteLength>MAX_RANGE||buf.byteLength!==expectedLen){{
+activePort.postMessage({{type:"error",request_id:reqId,code:"range_length_mismatch",message:"response length did not match requested range"}});
 return;
 }}
 activePort.postMessage({{type:"asset_chunk",request_id:reqId,path:msg.path,content_type:res.headers.get("content-type")||"application/octet-stream",offset:msg.range_start,byte_length:buf.byteLength,buffer:buf}},[buf]);
@@ -313,23 +313,24 @@ fn sha256_csp_hash(content: &str) -> String {
 }
 
 /// Strips any `#...` URL fragment containing a capability key parameter (`k=` or `%6b=`,
-/// case-insensitive) across all whitespace-delimited tokens in `input`.
+/// case-insensitive, ignoring ASCII control characters such as `\t`, `\n`, `\r`, `\u{0007}`)
+/// across space-delimited tokens in `input`.
 ///
-/// Handles `#k=...`, `#x#k=...`, `#?k=...`, `#/v?k=...`, `#a&k=...`, `#%6b=...`, and
-/// multiple URLs within a single string.
+/// Handles `#k=...`, `#x#k=...`, `#?k=...`, `#/v?k=...`, `#a&k=...`, `#%6b=...`,
+/// `#k\u{0007}=...`, `#k\t=...`, `#\nk=...`, and multiple URLs within a single string.
 pub fn redact_capability_fragment(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.char_indices().peekable();
 
     while let Some((idx, ch)) = chars.next() {
-        if ch.is_whitespace() {
+        if ch == ' ' {
             out.push(ch);
             continue;
         }
         let start = idx;
         let mut end = idx + ch.len_utf8();
         while let Some(&(next_idx, next_ch)) = chars.peek() {
-            if next_ch.is_whitespace() {
+            if next_ch == ' ' {
                 break;
             }
             end = next_idx + next_ch.len_utf8();
@@ -346,9 +347,13 @@ fn redact_single_token(token: &str) -> String {
     let Some((base, fragment)) = token.split_once('#') else {
         return token.to_string();
     };
-    let lower = fragment.to_ascii_lowercase();
-    let decoded = lower.replace("%6b", "k");
-    if contains_capability_key_param(&decoded) {
+    let normalized: String = fragment
+        .chars()
+        .filter(|c| !c.is_ascii_control())
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .replace("%6b", "k");
+    if contains_capability_key_param(&normalized) {
         base.to_string()
     } else {
         token.to_string()
@@ -356,7 +361,12 @@ fn redact_single_token(token: &str) -> String {
 }
 
 fn contains_capability_key_param(fragment_lower: &str) -> bool {
-    fragment_lower.contains("k=")
+    if fragment_lower.starts_with("k=") {
+        return true;
+    }
+    fragment_lower.as_bytes().windows(3).any(|win| {
+        matches!(win[0], b'&' | b'?' | b'/' | b'#' | b';') && win[1] == b'k' && win[2] == b'='
+    })
 }
 
 /// Recursively strips capability secret fragments from BOTH object keys and string values
@@ -531,6 +541,9 @@ mod tests {
         assert!(shell.html.contains("if(res.status!==206)"));
         assert!(shell
             .html
+            .contains("if(buf.byteLength>MAX_RANGE||buf.byteLength!==expectedLen)"));
+        assert!(shell
+            .html
             .contains("if((end-start+1)>MAX_RANGE)return false;"));
         assert!(shell.html.contains(&shell.frame_challenge));
         assert!(shell.csp.contains("frame-src https://sandbox.example"));
@@ -547,6 +560,9 @@ mod tests {
             "https://example.org/a/1#%6b=secret123",
             "https://example.org/a/1#%6B=secret123",
             "https://example.org/a/1#foo=bar&k=secret123",
+            "https://example.org/a/1#k\u{0007}=secret123",
+            "https://example.org/a/1#k\t=secret123",
+            "https://example.org/a/1#\nk=secret123",
         ] {
             let out = redact_capability_fragment(input);
             assert_eq!(out, "https://example.org/a/1", "failed for {input}");
@@ -566,13 +582,21 @@ mod tests {
     fn redacts_json_keys_and_values() {
         let mut val = json!({
             "https://a.example/#k=keysecret": "ok https://b.example/#%6b=valsecret",
-            "nested": ["https://c.example/#x#k=arrsecret"]
+            "nested": [
+                "https://c.example/#x#k=arrsecret",
+                "https://d.example/#k\u{0007}=bellsecret",
+                "https://e.example/#k\t=tabsecret",
+                "https://f.example/#\nk=nlsecret"
+            ]
         });
         redact_json_value(&mut val);
         let s = serde_json::to_string(&val).expect("json");
         assert!(!s.contains("keysecret"));
         assert!(!s.contains("valsecret"));
         assert!(!s.contains("arrsecret"));
+        assert!(!s.contains("bellsecret"));
+        assert!(!s.contains("tabsecret"));
+        assert!(!s.contains("nlsecret"));
     }
 
     #[test]

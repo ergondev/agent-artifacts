@@ -236,7 +236,7 @@ fn handle_request(
                     jsonrpc: "2.0",
                     id,
                     result: Some(json!({
-                        "content": [{ "type": "text", "text": msg }],
+                        "content": [{ "type": "text", "text": redact_capability_fragment(&msg) }],
                         "isError": true
                     })),
                     error: None,
@@ -249,19 +249,18 @@ fn handle_request(
             result: None,
             error: Some(JsonRpcError {
                 code: -32601,
-                message: format!("method not found: {other}"),
+                message: format!("method not found: {}", redact_capability_fragment(other)),
             }),
         },
     };
     Some(response)
 }
 
-/// Serializes any JSON-RPC response after recursively redacting capability secret fragments
-/// across ALL `result`, `error`, key, and string fields.
+/// Serializes a JSON-RPC response whose values and error messages have already been redacted
+/// via [`redact_json_value`] or [`redact_capability_fragment`], without re-running string
+/// redaction over already-serialized JSON text.
 fn serialize_redacted_response(resp: &JsonRpcResponse) -> Option<String> {
-    let mut value = serde_json::to_value(resp).ok()?;
-    redact_json_value(&mut value);
-    serde_json::to_string(&value).ok()
+    serde_json::to_string(resp).ok()
 }
 
 /// Reads a single newline-delimited line up to `max_bytes`.
@@ -493,6 +492,56 @@ mod tests {
         )
         .expect_err("non-string kind");
         assert!(err.contains("must be a string"));
+    }
+
+    #[test]
+    fn serialize_redacted_response_preserves_valid_json_with_escaped_newline() {
+        let mut registry = ArtifactCatalogueRegistry::new();
+        registry
+            .register(CatalogueEntry {
+                id: "notes-sdk".to_string(),
+                kind: CatalogueKind::Sdk,
+                version: "1.0.0".to_string(),
+                title: "Notes SDK".to_string(),
+                description: "Notes #1\nrisk=low".to_string(),
+                import_specifier: None,
+                capabilities: vec![],
+                docs_url: Some("https://example.org/docs#k\t=tabsecret".to_string()),
+            })
+            .expect("register");
+        let policy = LocalOnlyPolicyHook::new();
+
+        let resp = handle_request(
+            JsonRpcRequest {
+                jsonrpc: Some("2.0".to_string()),
+                id: Some(json!(3)),
+                method: "tools/call".to_string(),
+                params: json!({
+                    "name": "artifacts_catalogue_list",
+                    "arguments": {}
+                }),
+            },
+            &registry,
+            &policy,
+        )
+        .expect("response");
+
+        let line = serialize_redacted_response(&resp).expect("serialized");
+        let outer: Value = serde_json::from_str(&line).expect("outer JSON-RPC line must parse");
+        assert!(!line.contains("tabsecret"));
+
+        let text = outer["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text string");
+        let inner: Value = serde_json::from_str(text).expect("content[0].text must parse");
+        assert_eq!(
+            inner["entries"][0]["description"].as_str(),
+            Some("Notes #1\nrisk=low")
+        );
+        assert_eq!(
+            inner["entries"][0]["docsUrl"].as_str(),
+            Some("https://example.org/docs")
+        );
     }
 
     #[test]
