@@ -320,6 +320,18 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+fn parse_jsonrpc_request(trimmed: &str) -> Result<JsonRpcRequest, JsonRpcResponse> {
+    serde_json::from_str(trimmed).map_err(|e| JsonRpcResponse {
+        jsonrpc: "2.0",
+        id: Value::Null,
+        result: None,
+        error: Some(JsonRpcError {
+            code: -32700,
+            message: redact_capability_fragment(&format!("parse error: {e}")),
+        }),
+    })
+}
+
 fn main() -> ExitCode {
     let registry = match load_registry() {
         Ok(r) => r,
@@ -348,7 +360,7 @@ fn main() -> ExitCode {
                     result: None,
                     error: Some(JsonRpcError {
                         code: -32600,
-                        message: format!("invalid request: {e}"),
+                        message: redact_capability_fragment(&format!("invalid request: {e}")),
                     }),
                 };
                 if let Some(encoded) = serialize_redacted_response(&err_resp) {
@@ -369,18 +381,9 @@ fn main() -> ExitCode {
         if trimmed.is_empty() {
             continue;
         }
-        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+        let req: JsonRpcRequest = match parse_jsonrpc_request(trimmed) {
             Ok(r) => r,
-            Err(e) => {
-                let err_resp = JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id: Value::Null,
-                    result: None,
-                    error: Some(JsonRpcError {
-                        code: -32700,
-                        message: format!("parse error: {e}"),
-                    }),
-                };
+            Err(err_resp) => {
                 if let Some(encoded) = serialize_redacted_response(&err_resp) {
                     let _ = writeln!(out, "{encoded}");
                     let _ = out.flush();
@@ -542,6 +545,21 @@ mod tests {
             inner["entries"][0]["docsUrl"].as_str(),
             Some("https://example.org/docs")
         );
+    }
+
+    #[test]
+    fn parse_jsonrpc_request_redacts_capability_secrets_in_parse_error() {
+        let err_resp = parse_jsonrpc_request("\"https://a.example/x#k=SECRET\"")
+            .expect_err("malformed request must return parse error");
+        let encoded = serialize_redacted_response(&err_resp).expect("serialized");
+        assert!(!encoded.contains("SECRET"));
+        assert!(!encoded.contains("#k="));
+        assert!(encoded.contains("parse error"));
+
+        let err_escaped = parse_jsonrpc_request("[\"https://a.example/x#k\\t=TABSECRET\"]")
+            .expect_err("malformed request with literal escape must fail");
+        let encoded_escaped = serialize_redacted_response(&err_escaped).expect("serialized");
+        assert!(!encoded_escaped.contains("TABSECRET"));
     }
 
     #[test]

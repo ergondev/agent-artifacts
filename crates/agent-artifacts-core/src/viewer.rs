@@ -313,11 +313,13 @@ fn sha256_csp_hash(content: &str) -> String {
 }
 
 /// Strips any `#...` URL fragment containing a capability key parameter (`k=` or `%6b=`,
-/// case-insensitive, ignoring ASCII control characters such as `\t`, `\n`, `\r`, `\u{0007}`)
+/// case-insensitive, ignoring Unicode control characters such as `\t`, `\n`, `\r`, `\u{0007}`,
+/// `\u{0085}` as well as literal escape sequences `\t`, `\n`, `\r`, `\u{...}`, `\uXXXX`)
 /// across space-delimited tokens in `input`.
 ///
-/// Handles `#k=...`, `#x#k=...`, `#?k=...`, `#/v?k=...`, `#a&k=...`, `#%6b=...`,
-/// `#k\u{0007}=...`, `#k\t=...`, `#\nk=...`, and multiple URLs within a single string.
+/// Handles `#k=...`, `#x#k=...`, `#?k=...`, `#/v?k=...`, `#a&k=...`, `#%6b=...`, `#%3Fk=...`,
+/// `#!k=...`, `#a,k=...`, `#k\u{0007}=...`, `#k\t=...`, `#\nk=...`, `#k\u{0085}=...`, and
+/// multiple URLs within a single string.
 pub fn redact_capability_fragment(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.char_indices().peekable();
@@ -347,16 +349,108 @@ fn redact_single_token(token: &str) -> String {
     let Some((base, fragment)) = token.split_once('#') else {
         return token.to_string();
     };
-    let normalized: String = fragment
+    let unescaped = strip_literal_escapes(fragment);
+    let filtered: String = unescaped
         .chars()
-        .filter(|c| !c.is_ascii_control())
+        .filter(|c| !c.is_control())
         .collect::<String>()
-        .to_ascii_lowercase()
-        .replace("%6b", "k");
-    if contains_capability_key_param(&normalized) {
+        .to_ascii_lowercase();
+    let decoded = decode_percent_ascii(&filtered);
+    if contains_capability_key_param(&decoded) {
         base.to_string()
     } else {
         token.to_string()
+    }
+}
+
+/// Strips literal backslash escape sequences commonly emitted by `Debug` or JSON formatters
+/// (`\t`, `\n`, `\r`, `\u{...}`, `\uXXXX`) before capability fragment matching.
+fn strip_literal_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some('t' | 'n' | 'r') => {
+                    chars.next();
+                    continue;
+                }
+                Some('u') => {
+                    let mut lookahead = chars.clone();
+                    lookahead.next(); // consume 'u'
+                    if lookahead.peek() == Some(&'{') {
+                        lookahead.next(); // consume '{'
+                        let mut hex_count = 0usize;
+                        let mut closed = false;
+                        for next in lookahead.by_ref() {
+                            if next == '}' {
+                                closed = hex_count > 0;
+                                break;
+                            }
+                            if next.is_ascii_hexdigit() {
+                                hex_count += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if closed {
+                            chars = lookahead;
+                            continue;
+                        }
+                    } else {
+                        let mut hex_count = 0usize;
+                        for _ in 0..4 {
+                            match lookahead.next() {
+                                Some(h) if h.is_ascii_hexdigit() => hex_count += 1,
+                                _ => break,
+                            }
+                        }
+                        if hex_count == 4 {
+                            chars = lookahead;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Decodes valid `%XX` percent-encoded ASCII bytes to lowercase characters for boundary checks.
+fn decode_percent_ascii(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                let decoded = (hi << 4) | lo;
+                if decoded.is_ascii() {
+                    let ch = (decoded as char).to_ascii_lowercase();
+                    if !ch.is_control() {
+                        out.push(ch);
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -364,9 +458,10 @@ fn contains_capability_key_param(fragment_lower: &str) -> bool {
     if fragment_lower.starts_with("k=") {
         return true;
     }
-    fragment_lower.as_bytes().windows(3).any(|win| {
-        matches!(win[0], b'&' | b'?' | b'/' | b'#' | b';') && win[1] == b'k' && win[2] == b'='
-    })
+    let chars: Vec<char> = fragment_lower.chars().collect();
+    chars
+        .windows(3)
+        .any(|win| !win[0].is_alphanumeric() && win[1] == 'k' && win[2] == '=')
 }
 
 /// Recursively strips capability secret fragments from BOTH object keys and string values
@@ -563,10 +658,22 @@ mod tests {
             "https://example.org/a/1#k\u{0007}=secret123",
             "https://example.org/a/1#k\t=secret123",
             "https://example.org/a/1#\nk=secret123",
+            "https://example.org/a/1#k\\t=secret123",
+            "https://example.org/a/1#k\\n=secret123",
+            "https://example.org/a/1#k\\u{7}=secret123",
+            "https://example.org/a/1#k\\u0007=secret123",
+            "https://example.org/a/1#!k=secret123",
+            "https://example.org/a/1#a,k=secret123",
+            "https://example.org/a/1#%3Fk=secret123",
+            "https://example.org/a/1#k\u{0085}=secret123",
         ] {
             let out = redact_capability_fragment(input);
             assert_eq!(out, "https://example.org/a/1", "failed for {input}");
         }
+        assert_eq!(
+            redact_capability_fragment("Notes #1\nrisk=low"),
+            "Notes #1\nrisk=low"
+        );
         let multi = "see https://a.example/x#k=one and https://b.example/y#%6b=two end";
         assert_eq!(
             redact_capability_fragment(multi),
