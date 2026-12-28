@@ -484,6 +484,11 @@ impl HttpPublishTarget {
                     "server returned non-loopback plain HTTP publish URL".to_string(),
                 ));
             }
+            if !parsed_url.username().is_empty() || parsed_url.password().is_some() {
+                return Err(PublishError::HttpClient(
+                    "server returned publish URL with embedded credentials".to_string(),
+                ));
+            }
             sanitized
         } else {
             sanitize_terminal_text(&redact_publish_text(endpoint, self.token.as_deref()))
@@ -1273,6 +1278,19 @@ mod tests {
             .expect_err("must reject mismatched server digest");
         handle2.join().expect("server thread");
         assert!(matches!(mismatch_err, PublishError::HttpClient(_)));
+
+        let (userinfo_resp_url, _rec3, handle3) = spawn_mock_server(
+            "200 OK",
+            r#"{"url":"https://ok.example@evil.example/steal"}"#,
+            1,
+        );
+        let userinfo_err =
+            HttpPublishTarget::new(&userinfo_resp_url, None, HttpTargetFormat::Bundle)
+                .expect("target")
+                .publish(&bundle, &PublishRequest::default())
+                .expect_err("must reject userinfo in server-returned publish URL");
+        handle3.join().expect("server thread");
+        assert!(matches!(userinfo_err, PublishError::HttpClient(_)));
     }
 
     #[cfg(unix)]
