@@ -788,7 +788,12 @@ async fn asset_handler(
             headers.insert(header::CONTENT_RANGE, val);
         }
     }
-    if let Ok(val) = HeaderValue::from_str(&file_meta.media_type) {
+    let content_type = if file_meta.media_type == "text/html" {
+        "text/html; charset=utf-8"
+    } else {
+        file_meta.media_type.as_str()
+    };
+    if let Ok(val) = HeaderValue::from_str(content_type) {
         headers.insert(header::CONTENT_TYPE, val);
     }
     let csp = compose_artifact_csp(

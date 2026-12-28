@@ -306,6 +306,14 @@ impl ArtifactBundleVerifier {
                         reason: "UTF-16 BOM HTML files are not permitted; use UTF-8".to_string(),
                     });
                 }
+                if bytes.contains(&0x00) || bytes.contains(&0x1B) {
+                    return Err(VerificationError::UnsafeHtmlReference {
+                        file: normalized_path,
+                        reference: "encoding".to_string(),
+                        reason: "HTML file contains disallowed NUL or ESC bytes; use plain UTF-8"
+                            .to_string(),
+                    });
+                }
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|_| VerificationError::UnsafeHtmlReference {
                         file: normalized_path.clone(),
@@ -633,15 +641,19 @@ pub fn detect_media_type(path: &str) -> String {
         .to_string()
 }
 
-const HTML_PARSE_CHUNK_BYTES: usize = 4096;
-const MAX_HTML_NODES: usize = 50_000;
-const MAX_HTML_DEPTH: u16 = 512;
+const HTML_PARSE_CHUNK_BYTES: usize = 512;
+const MAX_HTML_NODES: usize = 20_000;
+const MAX_HTML_DEPTH: usize = 512;
+const MAX_HTML_ATTRS_PER_TAG: usize = 128;
+const MAX_HTML_TOTAL_ATTRS: usize = 50_000;
+const MAX_HTML_PARSE_DURATION: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Spec-compliant HTML5 document parser (`html5ever::parse_document`) with a lightweight
 /// `TreeSink` that validates URL-bearing attributes, `<base>`, `<meta http-equiv="refresh">`,
-/// and `<iframe srcdoc>` across all HTML5/SVG/MathML contexts (including after `<script>`,
-/// `<style>`, `<foreignObject>`, CDATA, and foster parenting), feeding input in bounded chunks
-/// and enforcing strict node-count and nesting-depth caps.
+/// `<meta charset>`, `<meta http-equiv="content-type">`, and `<iframe srcdoc>` across all
+/// HTML5/SVG/MathML contexts (including after `<script>`, `<style>`, `<foreignObject>`, CDATA,
+/// and foster parenting), feeding input in small chunks with strict node-count, relink-proof
+/// nesting-depth, attribute-count, and wall-clock deadline caps.
 fn verify_html_references(
     html_path: &str,
     html: &str,
@@ -661,7 +673,6 @@ fn verify_html_references(
     struct NodeEntry {
         name: Option<QualName>,
         parent: Option<usize>,
-        depth: u16,
         template_contents: Option<usize>,
         mathml_annotation_xml_integration_point: bool,
     }
@@ -682,6 +693,7 @@ fn verify_html_references(
         html_path: &'a str,
         bundle_files: &'a BTreeSet<&'a str>,
         nodes: RefCell<Vec<NodeEntry>>,
+        total_attrs: RefCell<usize>,
         error: Rc<RefCell<Option<VerificationError>>>,
     }
 
@@ -695,7 +707,6 @@ fn verify_html_references(
             let doc = NodeEntry {
                 name: None,
                 parent: None,
-                depth: 0,
                 template_contents: None,
                 mathml_annotation_xml_integration_point: false,
             };
@@ -703,6 +714,7 @@ fn verify_html_references(
                 html_path,
                 bundle_files,
                 nodes: RefCell::new(vec![doc]),
+                total_attrs: RefCell::new(0),
                 error,
             }
         }
@@ -739,22 +751,36 @@ fn verify_html_references(
                 return;
             }
             let mut nodes = self.nodes.borrow_mut();
-            let parent_depth = nodes.get(parent_id).map(|n| n.depth).unwrap_or(0);
-            let new_depth = parent_depth.saturating_add(1);
-            if new_depth > MAX_HTML_DEPTH {
-                drop(nodes);
-                self.set_error(VerificationError::UnsafeHtmlReference {
-                    file: self.html_path.to_string(),
-                    reference: "dom".to_string(),
-                    reason: format!(
-                        "HTML document exceeds maximum nesting depth ({MAX_HTML_DEPTH})"
-                    ),
-                });
-                return;
+            // Relink-proof depth check: walk parent pointers directly up to MAX_HTML_DEPTH + 1
+            // steps so adoption-agency reparenting cannot reset or spoof cached depth.
+            let mut depth = 1usize;
+            let mut cur = Some(parent_id);
+            while let Some(id) = cur {
+                if id == child_id {
+                    drop(nodes);
+                    self.set_error(VerificationError::UnsafeHtmlReference {
+                        file: self.html_path.to_string(),
+                        reference: "dom".to_string(),
+                        reason: "HTML document contains a DOM parent cycle".to_string(),
+                    });
+                    return;
+                }
+                depth += 1;
+                if depth > MAX_HTML_DEPTH {
+                    drop(nodes);
+                    self.set_error(VerificationError::UnsafeHtmlReference {
+                        file: self.html_path.to_string(),
+                        reference: "dom".to_string(),
+                        reason: format!(
+                            "HTML document exceeds maximum nesting depth ({MAX_HTML_DEPTH})"
+                        ),
+                    });
+                    return;
+                }
+                cur = nodes.get(id).and_then(|n| n.parent);
             }
             if let Some(node) = nodes.get_mut(child_id) {
                 node.parent = Some(parent_id);
-                node.depth = new_depth;
             }
         }
 
@@ -762,9 +788,35 @@ fn verify_html_references(
             if self.has_error() {
                 return;
             }
+            if attrs.len() > MAX_HTML_ATTRS_PER_TAG {
+                self.set_error(VerificationError::UnsafeHtmlReference {
+                    file: self.html_path.to_string(),
+                    reference: "dom".to_string(),
+                    reason: format!(
+                        "HTML element exceeds maximum attribute count ({MAX_HTML_ATTRS_PER_TAG})"
+                    ),
+                });
+                return;
+            }
+            {
+                let mut total = self.total_attrs.borrow_mut();
+                *total = total.saturating_add(attrs.len());
+                if *total > MAX_HTML_TOTAL_ATTRS {
+                    drop(total);
+                    self.set_error(VerificationError::UnsafeHtmlReference {
+                        file: self.html_path.to_string(),
+                        reference: "dom".to_string(),
+                        reason: format!(
+                            "HTML document exceeds maximum total attribute count ({MAX_HTML_TOTAL_ATTRS})"
+                        ),
+                    });
+                    return;
+                }
+            }
             let tag_lower = str::to_ascii_lowercase(tag_name);
             let reject_svg_data = tag_lower != "img";
             let mut is_meta_refresh = false;
+            let mut is_meta_content_type = false;
             let mut meta_content: Option<String> = None;
 
             for attr in attrs {
@@ -782,9 +834,13 @@ fn verify_html_references(
 
                 let res = if tag_lower == "base" && attr_name == "href" {
                     validate_base_href(self.html_path, value)
+                } else if tag_lower == "meta" && attr_name == "charset" {
+                    validate_meta_charset(self.html_path, value)
                 } else if tag_lower == "meta" && attr_name == "http-equiv" {
                     if value.trim().eq_ignore_ascii_case("refresh") {
                         is_meta_refresh = true;
+                    } else if value.trim().eq_ignore_ascii_case("content-type") {
+                        is_meta_content_type = true;
                     }
                     Ok(())
                 } else if tag_lower == "meta" && attr_name == "content" {
@@ -817,10 +873,18 @@ fn verify_html_references(
             }
 
             if tag_lower == "meta" && is_meta_refresh {
-                if let Some(content) = meta_content {
+                if let Some(content) = meta_content.as_deref() {
                     if let Err(err) =
-                        validate_meta_refresh(self.html_path, &content, self.bundle_files)
+                        validate_meta_refresh(self.html_path, content, self.bundle_files)
                     {
+                        self.set_error(err);
+                        return;
+                    }
+                }
+            }
+            if tag_lower == "meta" && is_meta_content_type {
+                if let Some(content) = meta_content.as_deref() {
+                    if let Err(err) = validate_meta_content_type_charset(self.html_path, content) {
                         self.set_error(err);
                     }
                 }
@@ -871,7 +935,6 @@ fn verify_html_references(
                 Some(self.push_node(NodeEntry {
                     name: None,
                     parent: None,
-                    depth: 0,
                     template_contents: None,
                     mathml_annotation_xml_integration_point: false,
                 }))
@@ -881,7 +944,6 @@ fn verify_html_references(
             self.push_node(NodeEntry {
                 name: Some(name),
                 parent: None,
-                depth: 0,
                 template_contents,
                 mathml_annotation_xml_integration_point: flags
                     .mathml_annotation_xml_integration_point,
@@ -892,7 +954,6 @@ fn verify_html_references(
             self.push_node(NodeEntry {
                 name: None,
                 parent: None,
-                depth: 0,
                 template_contents: None,
                 mathml_annotation_xml_integration_point: false,
             })
@@ -902,7 +963,6 @@ fn verify_html_references(
             self.push_node(NodeEntry {
                 name: None,
                 parent: None,
-                depth: 0,
                 template_contents: None,
                 mathml_annotation_xml_integration_point: false,
             })
@@ -994,11 +1054,27 @@ fn verify_html_references(
         fn remove_from_parent(&self, target: &Self::Handle) {
             if let Some(node) = self.nodes.borrow_mut().get_mut(*target) {
                 node.parent = None;
-                node.depth = 0;
             }
         }
 
-        fn reparent_children(&self, _node: &Self::Handle, _new_parent: &Self::Handle) {}
+        fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
+            if self.has_error() {
+                return;
+            }
+            let children: Vec<usize> = self
+                .nodes
+                .borrow()
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, entry)| (entry.parent == Some(*node)).then_some(idx))
+                .collect();
+            for child_id in children {
+                self.link_child(*new_parent, child_id);
+                if self.has_error() {
+                    return;
+                }
+            }
+        }
 
         fn is_mathml_annotation_xml_integration_point(&self, handle: &Self::Handle) -> bool {
             self.nodes
@@ -1009,6 +1085,7 @@ fn verify_html_references(
         }
     }
 
+    let started = std::time::Instant::now();
     let error = Rc::new(RefCell::new(None));
     let sink = HtmlRefTreeSink::new(html_path, bundle_files, Rc::clone(&error));
     let mut parser = parse_document(sink, ParseOpts::default());
@@ -1022,9 +1099,49 @@ fn verify_html_references(
         if let Some(err) = error.borrow_mut().take() {
             return Err(err);
         }
+        if started.elapsed() > MAX_HTML_PARSE_DURATION {
+            return Err(VerificationError::UnsafeHtmlReference {
+                file: html_path.to_string(),
+                reference: "dom".to_string(),
+                reason: "HTML document exceeded maximum parse duration".to_string(),
+            });
+        }
         offset = end;
     }
     parser.finish()
+}
+
+fn validate_meta_charset(html_path: &str, value: &str) -> Result<(), VerificationError> {
+    let normalized = value.trim().trim_matches(|c| c == '"' || c == '\'');
+    if normalized.eq_ignore_ascii_case("utf-8") || normalized.eq_ignore_ascii_case("utf8") {
+        Ok(())
+    } else {
+        Err(VerificationError::UnsafeHtmlReference {
+            file: html_path.to_string(),
+            reference: "encoding".to_string(),
+            reason: format!(
+                "non-UTF-8 <meta charset=\"{}\"> is not permitted",
+                normalized
+            ),
+        })
+    }
+}
+
+fn validate_meta_content_type_charset(
+    html_path: &str,
+    content: &str,
+) -> Result<(), VerificationError> {
+    let lower = content.to_ascii_lowercase();
+    for part in lower.split(';') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed.strip_prefix("charset") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                return validate_meta_charset(html_path, val);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_base_href(html_path: &str, value: &str) -> Result<(), VerificationError> {
@@ -1708,11 +1825,12 @@ mod tests {
         fs::write(tmp.path().join("index.html"), &html).expect("write 1mb html");
 
         let start = std::time::Instant::now();
-        let report = ArtifactBundleVerifier::new()
-            .verify_dir(tmp.path())
-            .expect("verify 1mb html");
+        let res = ArtifactBundleVerifier::new().verify_dir(tmp.path());
         let elapsed = start.elapsed();
-        assert_eq!(report.entry, "index.html");
+        assert!(
+            matches!(res, Err(VerificationError::UnsafeHtmlReference { .. })),
+            "expected node-cap rejection for >20k <script> elements, got {res:?}"
+        );
         assert!(
             elapsed.as_millis() < 2500,
             "1 MiB script HTML verification took too long: {elapsed:?}"
@@ -1901,5 +2019,149 @@ mod tests {
             ArtifactBundleVerifier::new().verify_dir(tmp.path()),
             Err(VerificationError::UnsafeHtmlReference { .. })
         ));
+    }
+
+    #[test]
+    fn html_verifier_caps_round5_dos_payloads() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+
+        // 1. Adoption-agency depth reset + formatting element explosion (~160 KB) + </article><p>x
+        let mut p1 = String::with_capacity(170 * 1024);
+        p1.push_str("<!doctype html><html><body>");
+        let mut n = 0usize;
+        while p1.len() < 160 * 1024 {
+            p1.push_str(&format!("<b><i a{n}><u a{n}><s a{n}><div></b>"));
+            n += 1;
+        }
+        p1.push_str("</article><p>x");
+        fs::write(tmp.path().join("index.html"), &p1).expect("write p1");
+        let start = std::time::Instant::now();
+        let err = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("payload 1 must be rejected");
+        assert!(matches!(err, VerificationError::UnsafeHtmlReference { .. }));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(2500),
+            "payload 1 took too long: {:?}",
+            start.elapsed()
+        );
+
+        // 2. Depth reset + repeated </ul> (392 KB)
+        let mut p2 = String::with_capacity(400 * 1024);
+        p2.push_str("<!doctype html><html><body>");
+        let mut n = 0usize;
+        while p2.len() < 200 * 1024 {
+            p2.push_str(&format!("<b><i a{n}><div></b>"));
+            n += 1;
+        }
+        while p2.len() < 392 * 1024 {
+            p2.push_str("</ul>");
+        }
+        fs::write(tmp.path().join("index.html"), &p2).expect("write p2");
+        let start = std::time::Instant::now();
+        let err = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("payload 2 must be rejected");
+        assert!(matches!(err, VerificationError::UnsafeHtmlReference { .. }));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(2500),
+            "payload 2 took too long: {:?}",
+            start.elapsed()
+        );
+
+        // 3. One <b> with 8,000 attributes followed by repeated <p>x
+        let mut p3 = String::with_capacity(128 * 1024);
+        p3.push_str("<!doctype html><html><body><b");
+        for i in 0..8_000 {
+            p3.push_str(&format!(" a{i}"));
+        }
+        p3.push('>');
+        for _ in 0..500 {
+            p3.push_str("<p>x");
+        }
+        fs::write(tmp.path().join("index.html"), &p3).expect("write p3");
+        let start = std::time::Instant::now();
+        let err = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("payload 3 must be rejected");
+        assert!(matches!(err, VerificationError::UnsafeHtmlReference { .. }));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(2500),
+            "payload 3 took too long: {:?}",
+            start.elapsed()
+        );
+
+        // 4. One tag with 160,000 attributes
+        let mut p4 = String::with_capacity(1_280 * 1024);
+        p4.push_str("<!doctype html><html><body><b");
+        for i in 0..160_000 {
+            p4.push_str(&format!(" a{i}"));
+        }
+        p4.push('>');
+        fs::write(tmp.path().join("index.html"), &p4).expect("write p4");
+        let start = std::time::Instant::now();
+        let err = ArtifactBundleVerifier::new()
+            .verify_dir(tmp.path())
+            .expect_err("payload 4 must be rejected");
+        assert!(matches!(err, VerificationError::UnsafeHtmlReference { .. }));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(2500),
+            "payload 4 took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn rejects_non_utf8_declared_charset_and_nul_or_esc_bytes() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+
+        // ISO-2022-JP with ESC byte and meta charset
+        let iso_bytes =
+            b"<html><head><meta charset=\"iso-2022-jp\"></head><body>\x1b$B</body></html>";
+        fs::write(tmp.path().join("index.html"), iso_bytes).expect("write iso");
+        assert!(matches!(
+            ArtifactBundleVerifier::new().verify_dir(tmp.path()),
+            Err(VerificationError::UnsafeHtmlReference { .. })
+        ));
+
+        // BOM-less UTF-16 (`<?x` with NUL bytes)
+        let bomless_utf16 = b"<\x00?\x00x\x00m\x00l\x00";
+        fs::write(tmp.path().join("index.html"), bomless_utf16).expect("write bomless utf16");
+        assert!(matches!(
+            ArtifactBundleVerifier::new().verify_dir(tmp.path()),
+            Err(VerificationError::UnsafeHtmlReference { .. })
+        ));
+
+        // <meta charset="latin1">
+        fs::write(
+            tmp.path().join("index.html"),
+            r#"<html><head><meta charset="latin1"></head><body>ok</body></html>"#,
+        )
+        .expect("write latin1");
+        assert!(matches!(
+            ArtifactBundleVerifier::new().verify_dir(tmp.path()),
+            Err(VerificationError::UnsafeHtmlReference { .. })
+        ));
+
+        // <meta http-equiv="content-type" content="text/html; charset=shift_jis">
+        fs::write(
+            tmp.path().join("index.html"),
+            r#"<html><head><meta http-equiv="content-type" content="text/html; charset=shift_jis"></head><body>ok</body></html>"#,
+        )
+        .expect("write http-equiv content-type");
+        assert!(matches!(
+            ArtifactBundleVerifier::new().verify_dir(tmp.path()),
+            Err(VerificationError::UnsafeHtmlReference { .. })
+        ));
+
+        // Valid UTF-8 <meta charset="utf-8"> passes
+        fs::write(
+            tmp.path().join("index.html"),
+            r#"<html><head><meta charset="utf-8"></head><body>ok</body></html>"#,
+        )
+        .expect("write utf8");
+        assert!(ArtifactBundleVerifier::new().verify_dir(tmp.path()).is_ok());
     }
 }

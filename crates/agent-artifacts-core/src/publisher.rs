@@ -469,6 +469,22 @@ impl HttpPublishTarget {
         };
 
         let location = if let Some(raw_url) = parsed.get("url").and_then(Value::as_str) {
+            if raw_url.contains('\\') {
+                return Err(PublishError::HttpClient(
+                    "server returned publish URL containing backslash".to_string(),
+                ));
+            }
+            if let Some((_, after_scheme)) = raw_url.split_once("://") {
+                let authority = after_scheme
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or(after_scheme);
+                if authority.contains('@') {
+                    return Err(PublishError::HttpClient(
+                        "server returned publish URL with embedded credentials".to_string(),
+                    ));
+                }
+            }
             let sanitized =
                 sanitize_terminal_text(&redact_publish_text(raw_url, self.token.as_deref()));
             let parsed_url = Url::parse(&sanitized).map_err(|_| {
@@ -489,7 +505,7 @@ impl HttpPublishTarget {
                     "server returned publish URL with embedded credentials".to_string(),
                 ));
             }
-            sanitized
+            parsed_url.as_str().to_string()
         } else {
             sanitize_terminal_text(&redact_publish_text(endpoint, self.token.as_deref()))
         };
@@ -568,10 +584,15 @@ impl HttpPublishTarget {
                 "{base}/{encoded_slug}/{}",
                 encode_url_path_segments(&safe_rel)
             );
+            let content_type = if file_meta.media_type == "text/html" {
+                "text/html; charset=utf-8"
+            } else {
+                file_meta.media_type.as_str()
+            };
             let mut req_builder = self
                 .client
                 .put(&url)
-                .header(CONTENT_TYPE, &file_meta.media_type)
+                .header(CONTENT_TYPE, content_type)
                 .header(HEADER_S3_META_SHA256, &file_meta.sha256);
 
             if let Some(ref tok) = self.token {
@@ -1291,6 +1312,23 @@ mod tests {
                 .expect_err("must reject userinfo in server-returned publish URL");
         handle3.join().expect("server thread");
         assert!(matches!(userinfo_err, PublishError::HttpClient(_)));
+
+        for bad_body in [
+            r#"{"url":"https://ok.example\\@evil.example/"}"#,
+            r#"{"url":"https://@evil.example/"}"#,
+            r#"{"url":"https://viewer.example/path\\sub"}"#,
+        ] {
+            let (bad_url, _rec_b, handle_b) = spawn_mock_server("200 OK", bad_body, 1);
+            let bad_err = HttpPublishTarget::new(&bad_url, None, HttpTargetFormat::Bundle)
+                .expect("target")
+                .publish(&bundle, &PublishRequest::default())
+                .expect_err("must reject backslash/empty-userinfo URL");
+            handle_b.join().expect("server thread");
+            assert!(
+                matches!(bad_err, PublishError::HttpClient(_)),
+                "unexpected error for {bad_body}: {bad_err:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
