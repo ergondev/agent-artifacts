@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -123,6 +123,8 @@ impl ArtifactBundleVerifier {
     }
 
     pub fn verify_dir(&self, bundle_dir: &Path) -> Result<VerificationReport, VerificationError> {
+        let bundle_dir_buf = strip_trailing_slashes(bundle_dir);
+        let bundle_dir = bundle_dir_buf.as_path();
         let root_meta = fs::symlink_metadata(bundle_dir)
             .map_err(|_| VerificationError::InvalidBundleDir(bundle_dir.display().to_string()))?;
         if root_meta.file_type().is_symlink() {
@@ -181,6 +183,7 @@ impl ArtifactBundleVerifier {
         let mut all_script_hashes: BTreeSet<String> = BTreeSet::new();
         let mut all_style_hashes: BTreeSet<String> = BTreeSet::new();
         let mut total_bytes: u64 = 0;
+        let mut entry_count: usize = 0;
 
         for entry_res in WalkDir::new(bundle_dir)
             .follow_links(false)
@@ -209,6 +212,14 @@ impl ArtifactBundleVerifier {
                 return Err(VerificationError::SymlinkRejected(raw_rel));
             }
 
+            entry_count = entry_count.saturating_add(1);
+            if entry_count > self.limits.max_file_count {
+                return Err(VerificationError::TooManyFiles {
+                    actual: entry_count,
+                    limit: self.limits.max_file_count,
+                });
+            }
+
             let normalized_path = validate_and_normalize_posix_path(&raw_rel)?;
             let folded = unicode_case_fold(&normalized_path);
 
@@ -223,7 +234,7 @@ impl ArtifactBundleVerifier {
             }
 
             if !file_type.is_file() {
-                continue;
+                return Err(VerificationError::UnsupportedFileType(normalized_path));
             }
 
             // Also record all intermediate directory prefixes for collision detection.
@@ -453,18 +464,26 @@ pub fn unicode_case_fold(input: &str) -> String {
     folded.nfc().collect()
 }
 
-/// Opens a file without following symlinks on Unix platforms.
+/// Strips trailing path separators so `symlink_metadata` inspects the symlink itself
+/// rather than resolving through a trailing slash on Unix.
+pub(crate) fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    let raw = path.as_os_str().to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() && !raw.is_empty() {
+        PathBuf::from("/")
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+/// Opens a file without following symlinks on Unix platforms using `libc::O_NOFOLLOW`.
 pub(crate) fn open_no_follow(path: &Path) -> Result<File, std::io::Error> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const O_NOFOLLOW: i32 = 0o400000;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        const O_NOFOLLOW: i32 = 0x0100;
-        options.custom_flags(O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW);
     }
     options.open(path)
 }
@@ -530,6 +549,7 @@ fn extract_inline_tag_hashes(html: &str, tag: &str, skip_with_src: bool) -> Vec<
     let open_prefix = format!("<{tag}");
     let close_needle = format!("</{tag}>");
     let mut hashes = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut cursor = 0usize;
 
     while let Some(rel_start) = lower[cursor..].find(&open_prefix) {
@@ -557,7 +577,7 @@ fn extract_inline_tag_hashes(html: &str, tag: &str, skip_with_src: bool) -> Vec<
         if !has_src {
             let body = &html[content_start..content_end];
             let hash = sha256_csp_hash(body);
-            if !hashes.contains(&hash) {
+            if seen.insert(hash.clone()) {
                 hashes.push(hash);
             }
         }
@@ -729,6 +749,45 @@ mod tests {
             .verify_dir(tmp.path())
             .expect_err("symlink manifest");
         assert!(matches!(err, VerificationError::SymlinkRejected(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_root_with_trailing_slash() {
+        let real = tempdir().expect("real");
+        let holder = tempdir().expect("holder");
+        let link = holder.path().join("linkdir");
+        std::os::unix::fs::symlink(real.path(), &link).expect("symlink");
+        let with_slash = PathBuf::from(format!("{}/", link.display()));
+
+        let err = ArtifactBundleVerifier::new()
+            .verify_dir(&with_slash)
+            .expect_err("trailing slash symlink root");
+        assert!(matches!(err, VerificationError::SymlinkRejected(_)));
+    }
+
+    #[test]
+    fn counts_directories_toward_entry_cap_and_dedups_inline_hashes() {
+        let tmp = tempdir().expect("tempdir");
+        write_manifest(tmp.path(), ArtifactKind::Bundle, "index.html", vec![]);
+        fs::write(tmp.path().join("index.html"), "<html></html>").expect("write");
+        fs::create_dir_all(tmp.path().join("d1")).expect("d1");
+        fs::create_dir_all(tmp.path().join("d2")).expect("d2");
+
+        let verifier = ArtifactBundleVerifier::new().with_limits(VerificationLimits {
+            max_file_count: 3,
+            ..VerificationLimits::default()
+        });
+        let err = verifier.verify_dir(tmp.path()).expect_err("entry cap");
+        assert!(matches!(err, VerificationError::TooManyFiles { .. }));
+
+        let mut html = String::from("<html><body>");
+        for i in 0..200 {
+            html.push_str(&format!("<script>const v={};</script>", i % 20));
+        }
+        html.push_str("</body></html>");
+        let hashes = extract_inline_tag_hashes(&html, "script", true);
+        assert_eq!(hashes.len(), 20);
     }
 
     #[test]

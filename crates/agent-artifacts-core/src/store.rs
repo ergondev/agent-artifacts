@@ -11,7 +11,8 @@ use uuid::{Uuid, Version};
 
 use crate::error::StoreError;
 use crate::verifier::{
-    open_no_follow, validate_and_normalize_posix_path, VerificationReport, VerifiedFile,
+    open_no_follow, strip_trailing_slashes, validate_and_normalize_posix_path, VerificationReport,
+    VerifiedFile,
 };
 
 const METADATA_FILENAME: &str = ".stored-bundle.json";
@@ -153,6 +154,8 @@ impl ArtifactBlobStore for LocalFsBlobStore {
         bundle_dir: &Path,
         max_bytes: u64,
     ) -> Result<StoredBundle, StoreError> {
+        let bundle_dir_buf = strip_trailing_slashes(bundle_dir);
+        let bundle_dir = bundle_dir_buf.as_path();
         let root_meta = fs::symlink_metadata(bundle_dir)?;
         if root_meta.file_type().is_symlink() {
             return Err(StoreError::SymlinkRejected(

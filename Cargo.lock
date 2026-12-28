@@ -18,6 +18,7 @@ name = "agent-artifacts-core"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "libc",
  "mime_guess",
  "serde",
  "serde_json",

@@ -5,7 +5,9 @@ use std::process::ExitCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use agent_artifacts_core::viewer::redact_json_value;
+use agent_artifacts_core::viewer::{
+    redact_capability_fragment, redact_json_value, sanitize_terminal_text,
+};
 use agent_artifacts_core::{
     ArtifactBundleVerifier, ArtifactCatalogueRegistry, ArtifactId, ArtifactPolicyHook,
     CatalogueKind, LocalOnlyPolicyHook,
@@ -320,7 +322,10 @@ fn main() -> ExitCode {
     let registry = match load_registry() {
         Ok(r) => r,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            eprintln!(
+                "error: {}",
+                sanitize_terminal_text(&redact_capability_fragment(&msg))
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -334,7 +339,7 @@ fn main() -> ExitCode {
         let line = match read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES) {
             Ok(Some(l)) => l,
             Ok(None) => break,
-            Err(e) => {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 let err_resp = JsonRpcResponse {
                     jsonrpc: "2.0",
                     id: Value::Null,
@@ -349,6 +354,13 @@ fn main() -> ExitCode {
                     let _ = out.flush();
                 }
                 continue;
+            }
+            Err(e) => {
+                eprintln!(
+                    "error: stdin read failure: {}",
+                    sanitize_terminal_text(&redact_capability_fragment(&e.to_string()))
+                );
+                return ExitCode::FAILURE;
             }
         };
         let trimmed = line.trim();

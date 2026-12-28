@@ -26,6 +26,9 @@ pub enum VerificationError {
     #[error("symlinks are not permitted inside static artifact bundles: {0}")]
     SymlinkRejected(String),
 
+    #[error("non-regular file type (FIFO, socket, or device) is not permitted: {0}")]
+    UnsupportedFileType(String),
+
     #[error("manifest entry file does not exist in bundle: {0}")]
     MissingEntry(String),
 

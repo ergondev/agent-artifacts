@@ -13,10 +13,10 @@ use axum::Router;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use agent_artifacts_core::{
-    build_sandbox_iframe_shell, build_strict_csp, encode_url_path_segments, redact_json_value,
-    sanitize_terminal_text, ArtifactBlobStore, ArtifactBundleVerifier, ArtifactCatalogueRegistry,
-    ArtifactId, ArtifactPolicyHook, BlobKey, CatalogueKind, LocalFsBlobStore, LocalOnlyPolicyHook,
-    PolicyAction, PolicyCheckRequest, ViewerShellConfig,
+    build_sandbox_iframe_shell, encode_url_path_segments, redact_capability_fragment,
+    redact_json_value, sanitize_terminal_text, ArtifactBlobStore, ArtifactBundleVerifier,
+    ArtifactCatalogueRegistry, ArtifactId, ArtifactPolicyHook, BlobKey, CatalogueKind,
+    LocalFsBlobStore, LocalOnlyPolicyHook, PolicyAction, PolicyCheckRequest, ViewerShellConfig,
 };
 
 #[derive(Debug, Parser)]
@@ -97,13 +97,17 @@ struct ServerState {
     shell_config: ViewerShellConfig,
 }
 
+fn format_cli_text(input: &str) -> String {
+    sanitize_terminal_text(&redact_capability_fragment(input))
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            eprintln!("error: {}", sanitize_terminal_text(&msg));
+            eprintln!("error: {}", format_cli_text(&msg));
             ExitCode::FAILURE
         }
     }
@@ -147,11 +151,11 @@ async fn run(cli: Cli) -> Result<(), String> {
                         let import = entry.import_specifier.as_deref().unwrap_or("-");
                         println!(
                             "{} [{:?} v{}] {} (import: {})",
-                            sanitize_terminal_text(&entry.id),
+                            format_cli_text(&entry.id),
                             entry.kind,
-                            sanitize_terminal_text(&entry.version),
-                            sanitize_terminal_text(&entry.title),
-                            sanitize_terminal_text(import)
+                            format_cli_text(&entry.version),
+                            format_cli_text(&entry.title),
+                            format_cli_text(import)
                         );
                     }
                 }
@@ -361,18 +365,62 @@ async fn asset_handler(
     if let Ok(val) = HeaderValue::from_str(&file_meta.media_type) {
         headers.insert(header::CONTENT_TYPE, val);
     }
-    let csp = if file_meta.script_hashes.is_empty() && file_meta.style_hashes.is_empty() {
-        sandbox.csp
-    } else {
-        build_strict_csp(&file_meta.script_hashes, &file_meta.style_hashes)
-    };
+    let csp = compose_artifact_csp(
+        &sandbox.csp,
+        &file_meta.script_hashes,
+        &file_meta.style_hashes,
+    );
     if let Ok(val) = HeaderValue::from_str(&csp) {
         headers.insert(header::CONTENT_SECURITY_POLICY, val);
     }
     response
 }
 
+/// Composes inline script/style hashes into `policy_csp` without dropping any directive
+/// enforced by `SandboxPolicy.csp` (including `sandbox allow-scripts`).
+fn compose_artifact_csp(
+    policy_csp: &str,
+    script_hashes: &[String],
+    style_hashes: &[String],
+) -> String {
+    if script_hashes.is_empty() && style_hashes.is_empty() {
+        return policy_csp.to_string();
+    }
+    let merge_directive = |directive: &str, hashes: &[String]| -> String {
+        if hashes.is_empty() {
+            return directive.to_string();
+        }
+        let Some((name, val)) = directive.split_once(' ') else {
+            return directive.to_string();
+        };
+        let joined = hashes.join(" ");
+        if val.trim() == "'none'" {
+            format!("{name} {joined}")
+        } else {
+            format!("{name} {val} {joined}")
+        }
+    };
+    policy_csp
+        .split(';')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(|d| {
+            if d.starts_with("script-src ") {
+                merge_directive(d, script_hashes)
+            } else if d.starts_with("style-src ") {
+                merge_directive(d, style_hashes)
+            } else {
+                d.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn apply_base_security_headers(headers: &mut axum::http::HeaderMap) {
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -408,5 +456,27 @@ mod tests {
         assert!(!is_allowed_host_header("127.0.0.1:9999", 8787));
         assert!(!is_allowed_host_header("evil.example:8787", 8787));
         assert!(!is_allowed_host_header("localhost.evil.example:8787", 8787));
+    }
+
+    #[test]
+    fn compose_artifact_csp_preserves_policy_directives() {
+        let policy_csp =
+            "sandbox allow-scripts; default-src 'none'; script-src 'none'; style-src 'none'; img-src 'none'; frame-ancestors 'none'";
+        let merged = compose_artifact_csp(
+            policy_csp,
+            &["'sha256-aaa=='".to_string()],
+            &["'sha256-bbb=='".to_string()],
+        );
+        assert!(merged.contains("sandbox allow-scripts"));
+        assert!(merged.contains("img-src 'none'"));
+        assert!(merged.contains("frame-ancestors 'none'"));
+        assert!(merged.contains("script-src 'sha256-aaa=='"));
+        assert!(merged.contains("style-src 'sha256-bbb=='"));
+    }
+
+    #[test]
+    fn format_cli_text_redacts_secrets_and_ansi() {
+        let out = format_cli_text("ok \x1b[31mhttps://a.example/x#k=secret\x1b[0m");
+        assert_eq!(out, "ok https://a.example/x");
     }
 }

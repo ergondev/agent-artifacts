@@ -135,7 +135,15 @@ pub fn build_sandbox_iframe_shell(
     let safe_title = escape_html(title);
     let sandbox_attr = sandbox_policy.iframe_sandbox_attr();
     let frame_challenge = Uuid::new_v4().simple().to_string();
-    let bootstrap_js = build_message_channel_bootstrap(&frame_challenge, MAX_ASSET_RANGE_BYTES);
+    let base_bundle_url = entry_url
+        .rsplit_once('/')
+        .map(|(dir, _)| format!("{dir}/"))
+        .unwrap_or_else(|| "/".to_string());
+    let bootstrap_js = build_message_channel_bootstrap(
+        &frame_challenge,
+        MAX_ASSET_RANGE_BYTES,
+        &redact_capability_fragment(&base_bundle_url),
+    );
     let script_hash = sha256_csp_hash(&bootstrap_js);
 
     let frame_src = config
@@ -146,7 +154,7 @@ pub fn build_sandbox_iframe_shell(
         .unwrap_or("'self'");
 
     let csp = format!(
-        "default-src 'none'; script-src {script_hash}; frame-src {frame_src}; \
+        "default-src 'none'; connect-src 'self'; script-src {script_hash}; frame-src {frame_src}; \
          base-uri 'none'; form-action 'none'; object-src 'none'"
     );
 
@@ -198,14 +206,20 @@ pub fn build_sandbox_iframe_html(
     .html
 }
 
-fn build_message_channel_bootstrap(frame_challenge: &str, max_range_bytes: u64) -> String {
+fn build_message_channel_bootstrap(
+    frame_challenge: &str,
+    max_range_bytes: u64,
+    base_bundle_url: &str,
+) -> String {
+    let base_json = serde_json::to_string(base_bundle_url).unwrap_or_else(|_| "\"/\"".to_string());
     format!(
         r#"(function(){{
 "use strict";
 const CHALLENGE="{frame_challenge}";
 const MAX_RANGE={max_range_bytes};
+const BASE_URL={base_json};
 const frame=document.getElementById("artifact-frame");
-let portRegistered=false;
+let initialized=false;
 let activePort=null;
 function isSafePath(p){{
 if(typeof p!=="string"||p.length===0||p.length>1024||p.startsWith("/")||p.includes("\\")||p.includes("\0"))return false;
@@ -213,31 +227,60 @@ const parts=p.split("/");
 for(let i=0;i<parts.length;i++){{const s=parts[i];if(s===""||s==="."||s===".."||s.includes(":"))return false;}}
 return true;
 }}
+function encodePath(p){{
+return p.split("/").map(encodeURIComponent).join("/");
+}}
 function isValidRange(start,end){{
-if(start!==undefined&&(!Number.isSafeInteger(start)||start<0))return false;
-if(end!==undefined&&(!Number.isSafeInteger(end)||end<0))return false;
-if(start!==undefined&&end!==undefined&&(end<start||(end-start)>MAX_RANGE))return false;
+if(!Number.isSafeInteger(start)||start<0)return false;
+if(!Number.isSafeInteger(end)||end<start)return false;
+if((end-start)>MAX_RANGE)return false;
 return true;
 }}
-window.addEventListener("message",function(event){{
-if(!frame||event.source!==frame.contentWindow)return;
-if(portRegistered)return;
-const data=event.data;
-if(!data||data.type!=="agent_artifacts_register_port"||data.challenge!==CHALLENGE)return;
-if(!event.ports||event.ports.length!==1)return;
-portRegistered=true;
-activePort=event.ports[0];
-activePort.onmessage=function(pe){{
+function handlePortMessage(pe){{
 const msg=pe.data;
 if(!msg||typeof msg!=="object")return;
 if(msg.type==="asset_request"){{
+const reqId=String(msg.request_id||"");
 if(!isSafePath(msg.path)||!isValidRange(msg.range_start,msg.range_end)){{
-activePort.postMessage({{type:"error",request_id:String(msg.request_id||""),code:"invalid_request",message:"invalid asset path or range"}});
+activePort.postMessage({{type:"error",request_id:reqId,code:"invalid_request",message:"invalid asset path or bounded range"}});
 return;
 }}
+const url=BASE_URL+encodePath(msg.path);
+const rangeHeader="bytes="+msg.range_start+"-"+msg.range_end;
+fetch(url,{{method:"GET",credentials:"same-origin",headers:{{"Range":rangeHeader}}}}).then(function(res){{
+if(!res.ok){{
+activePort.postMessage({{type:"error",request_id:reqId,code:"fetch_failed",message:"HTTP "+res.status}});
+return;
 }}
-}};
+return res.arrayBuffer().then(function(buf){{
+if(buf.byteLength>MAX_RANGE+1){{
+activePort.postMessage({{type:"error",request_id:reqId,code:"too_large",message:"response exceeded max range bytes"}});
+return;
+}}
+activePort.postMessage({{type:"asset_chunk",request_id:reqId,path:msg.path,content_type:res.headers.get("content-type")||"application/octet-stream",offset:msg.range_start,byte_length:buf.byteLength,buffer:buf}},[buf]);
+}});
+}}).catch(function(){{
+activePort.postMessage({{type:"error",request_id:reqId,code:"network_error",message:"asset fetch failed"}});
+}});
+}}
+}}
+if(frame){{
+frame.addEventListener("load",function(){{
+if(initialized||!frame.contentWindow)return;
+initialized=true;
+const channel=new MessageChannel();
+activePort=channel.port1;
+activePort.onmessage=handlePortMessage;
+frame.contentWindow.postMessage({{type:"agent_artifacts_init",challenge:CHALLENGE,protocol_version:"{ASSET_PROTOCOL_VERSION}"}},"*",[channel.port2]);
+}});
+}}
+window.addEventListener("message",function(event){{
+if(!frame||event.source!==frame.contentWindow)return;
+if(!initialized)return;
+const data=event.data;
+if(data&&data.type==="agent_artifacts_ack"&&data.challenge===CHALLENGE&&activePort){{
 activePort.postMessage({{type:"host_ready",protocol_version:"{ASSET_PROTOCOL_VERSION}"}});
+}}
 }});
 }})();"#
     )
@@ -473,7 +516,14 @@ mod tests {
         assert!(!shell.html.contains("supersecret"));
         assert!(shell.html.contains("Demo &lt;Title&gt;"));
         assert!(shell.html.contains("event.source!==frame.contentWindow"));
-        assert!(shell.html.contains("if(portRegistered)return;"));
+        assert!(shell
+            .html
+            .contains("if(initialized||!frame.contentWindow)return;"));
+        assert!(shell.html.contains("agent_artifacts_init"));
+        assert!(shell.html.contains("res.arrayBuffer()"));
+        assert!(shell
+            .html
+            .contains("if((end-start)>MAX_RANGE)return false;"));
         assert!(shell.html.contains(&shell.frame_challenge));
         assert!(shell.csp.contains("frame-src https://sandbox.example"));
         assert!(shell.csp.contains("script-src 'sha256-"));
