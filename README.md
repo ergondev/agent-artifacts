@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./favicon.svg" alt="agent-artifacts icon" width="96" height="96" />
+</p>
+
 # agent-artifacts
 
 Static artifact builder, verifier, loopback preview server, pluggable publisher, sandboxed viewer shell, policy hooks, immutable local blob store, and embedded SDK/library/API/tool catalogue for the Agent Ecosystem.
